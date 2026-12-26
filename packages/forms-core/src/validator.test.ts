@@ -669,3 +669,120 @@ describe('validateResponse', () => {
     ])
   })
 })
+
+describe('rich text parse limits', () => {
+  const rich = field('notes', 'rich_text')
+
+  it.each([
+    ['oversized markup with no visible text', '<p></p>'.repeat(80_000)],
+    ['too many tags', '<div>'.repeat(5_001)],
+    ['too many styled formatting tags', '<b data-n="1">'.repeat(21)],
+  ])('refuses %s before parsing', (_name, html) => {
+    expect(validateFieldValue(rich, html, 'draft')).toBe('Text is too long')
+  })
+
+  it('accepts a long formatted answer', () => {
+    const html = '<ul><li><p><strong>Checked</strong> the <a href="/x">anchor</a></p></li></ul>'
+    expect(validateFieldValue(rich, html.repeat(400), 'submit')).toBeNull()
+  })
+})
+
+describe('rich text nesting and response budget', () => {
+  const rich = field('notes', 'rich_text')
+
+  it.each([
+    ['unclosed nesting', '<div>'.repeat(101)],
+    ['closing tags that match nothing', '<div></p>'.repeat(101)],
+    ['closing tags inside attributes', '<div title="</div>">'.repeat(101)],
+    ['closing tags inside comments', '<div><!-- </div> -->'.repeat(101)],
+    ['closing tags inside bogus comments', '<div><!x </div>'.repeat(101)],
+    ['foreign content', `<svg>${'<source>'.repeat(101)}`],
+  ])('refuses %s', (_name, html) => {
+    expect(validateFieldValue(rich, html, 'draft')).toBe('Text is too long')
+  })
+
+  it('accepts deeply nested editor lists', () => {
+    const html = `${'<ul><li><p>a<br></p>'.repeat(20)}${'</li></ul>'.repeat(20)}`
+    expect(validateFieldValue(rich, html.repeat(5), 'submit')).toBeNull()
+  })
+
+  it('shares one tag budget across repeating rows', () => {
+    const schema = {
+      schemaVersion: 1,
+      title: { en: 'Rows' },
+      sections: [{ id: 'items', repeating: true, fields: [rich] }],
+    } as unknown as FormSchemaV1
+    const row = { notes: '<p>a</p>'.repeat(200) }
+    const rows = (count: number) => ({ items: Array.from({ length: count }, () => row) })
+
+    expect(validateResponse(schema, rows(25), 'draft')).toEqual([])
+    expect(validateResponse(schema, rows(27), 'draft').map((e) => e.fieldId)).toEqual([
+      'items.25.notes',
+      'items.26.notes',
+    ])
+  })
+})
+
+describe('rich text attribute limits', () => {
+  const rich = field('notes', 'rich_text')
+  const attributes = (count: number) => Array.from({ length: count }, (_, i) => `a${i}`).join(' ')
+
+  it.each([
+    ['one tag with many attributes', `<p ${attributes(51)}>x</p>`],
+    ['an end tag with many attributes', `<p>x</p ${attributes(51)}>`],
+    ['too many attributes in one answer', `<p ${attributes(50)}>x</p>`.repeat(101)],
+    ['attributes hidden behind raw text', `<textarea><!--</textarea><p ${attributes(51)}>x</p>`],
+  ])('refuses %s', (_name, html) => {
+    expect(validateFieldValue(rich, html, 'draft')).toBe('Text is too long')
+  })
+
+  it('accepts a table with many attributed cells', () => {
+    const cell = '<td colspan="1" rowspan="1" colwidth="120" style="text-align: left">a</td>'
+    const html = `<table><tbody>${`<tr>${cell.repeat(5)}</tr>`.repeat(100)}</tbody></table>`
+    expect(validateFieldValue(rich, html, 'submit')).toBeNull()
+  })
+
+  it('shares one attribute budget across repeating rows', () => {
+    const schema = {
+      schemaVersion: 1,
+      title: { en: 'Rows' },
+      sections: [{ id: 'items', repeating: true, fields: [rich] }],
+    } as unknown as FormSchemaV1
+    const row = { notes: `<p ${attributes(50)}>x</p>`.repeat(40) }
+    const values = { items: Array.from({ length: 6 }, () => row) }
+
+    expect(validateResponse(schema, values, 'draft').map((e) => e.fieldId)).toEqual([
+      'items.5.notes',
+    ])
+  })
+})
+
+describe('rich text re-created formatting elements', () => {
+  const rich = field('notes', 'rich_text')
+  const unclosed = Array.from(
+    { length: 20 },
+    (_, i) => `<b ${Array.from({ length: 50 }, (_, j) => `a${i}-${j}`).join(' ')}>`,
+  ).join('')
+
+  it('refuses unclosed formatting elements whose attributes every block would copy', () => {
+    const html = `<p>${unclosed}</p>${'<p>x</p>'.repeat(2_480)}`
+    expect(validateFieldValue(rich, html, 'draft')).toBe('Text is too long')
+  })
+
+  it.each([
+    ['unclosed links', '<p><a href="https://example.com" title="t">x</p>'.repeat(11)],
+    [
+      'end tags that do not match the innermost element',
+      '<a href="/x" title="t"><p></a>'.repeat(11),
+    ],
+  ])('refuses %s', (_name, html) => {
+    expect(validateFieldValue(rich, html, 'draft')).toBe('Text is too long')
+  })
+
+  it('accepts a long list of closed links and styled text', () => {
+    const item =
+      '<li><p><a href="https://example.com" target="_blank" rel="noopener" class="underline">x</a> ' +
+      '<strong><b style="color: red">y</b></strong></p></li>'
+    expect(validateFieldValue(rich, `<ul>${item.repeat(300)}</ul>`, 'submit')).toBeNull()
+  })
+})

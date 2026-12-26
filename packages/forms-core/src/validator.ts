@@ -161,10 +161,12 @@ export function validateResponse(
       }
     }
   }
+  // Only schema keys go on to rule evaluation: the context is copied once per
+  // repeating row, so unknown keys must not ride along.
+  const known: FieldValueMap = {}
   for (const key of Object.keys(values)) {
-    if (!allowedTopLevelKeys.has(key)) {
-      errors.push({ fieldId: key, message: t('Unknown response field') })
-    }
+    if (allowedTopLevelKeys.has(key)) known[key] = values[key]
+    else errors.push({ fieldId: key, message: t('Unknown response field') })
   }
 
   // Hoist repeating-section rows out of the flat payload so visibility rules
@@ -222,7 +224,7 @@ export function validateResponse(
     })
     if (invalidIndexes.size > 0) invalidRowIndexes[section.id] = invalidIndexes
   }
-  const ctx: EvalContext = { values, rows }
+  const ctx: EvalContext = { values: known, rows }
 
   let richTextTags = 0
   let richTextAttributes = 0
@@ -265,7 +267,7 @@ export function validateResponse(
         if (invalidRowIndexes[section.id]?.has(rowIndex)) return
         // Per-row visibility evaluates against the row's own values layered
         // over the top-level values — same as the filler.
-        const rowCtx: EvalContext = { ...ctx, values: { ...values, ...row } }
+        const rowCtx: EvalContext = { ...ctx, values: { ...known, ...row } }
         for (const field of section.fields) {
           if (!storesResponseValue(field)) continue
           const fieldVisible =

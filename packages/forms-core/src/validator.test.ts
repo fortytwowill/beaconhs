@@ -55,6 +55,30 @@ function schemaWith(fields: FormField[], repeating = false): FormSchemaV1 {
   }
 }
 
+describe('validateResponse unknown keys', () => {
+  it('does not copy unknown top-level values into each repeating row', () => {
+    const schema = {
+      schemaVersion: 1,
+      title: { en: 'Rows' },
+      sections: [
+        {
+          id: 'items',
+          repeating: true,
+          fields: [{ id: 'name', type: 'text', label: { en: 'Name' } }],
+        },
+      ],
+    } as unknown as FormSchemaV1
+    let reads = 0
+    const values = { items: Array.from({ length: 50 }, () => ({ name: 'a' })) }
+    Object.defineProperty(values, 'stray', { enumerable: true, get: () => ++reads })
+
+    const errors = validateResponse(schema, values, 'draft')
+
+    expect(errors).toEqual([{ fieldId: 'stray', message: 'Unknown response field' }])
+    expect(reads).toBe(0)
+  })
+})
+
 describe('validateFieldValue', () => {
   it('uses visible rich-text content for required and length checks', () => {
     const required = field('notes', 'rich_text', {

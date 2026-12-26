@@ -93,7 +93,28 @@ function boolText(value: string): string {
   return value
 }
 
-function applyTransform(value: string, op: string): string {
+// Mappings and request bodies are a few hundred characters and a few chained operations.
+const MAX_TEMPLATE_LENGTH = 64_000
+const MAX_TEMPLATE_OPS = 20
+// A record field or external ID. Request bodies pass MAX_BODY_LENGTH instead.
+const MAX_FIELD_LENGTH = 10_000
+export const MAX_BODY_LENGTH = 1_000_000
+// Characters all operations of one render may produce, as a multiple of its output limit.
+const WORK_FACTOR = 10
+// Across every row and field of one pull, so results that are each within limits cannot
+// add up to exhaust the process.
+const MAX_PULL_LENGTH = 100_000_000
+
+/** One row's data pushed one render over a limit; other rows may render fine. */
+export class TemplateLimitError extends Error {}
+
+function assertRenderedLength(length: number, maxLength: number): void {
+  if (length > maxLength) {
+    throw new TemplateLimitError(`Template output is longer than ${maxLength} characters.`)
+  }
+}
+
+function applyTransform(value: string, op: string, maxLength: number): string {
   const [nameRaw, ...args] = op.split(':')
   const name = (nameRaw ?? '').trim().toLowerCase()
   switch (name) {
@@ -125,20 +146,81 @@ function applyTransform(value: string, op: string): string {
       return value.trim() ? value : args.join(':')
     case 'replace': {
       const [from = '', to = ''] = args
-      return from ? value.split(from).join(to) : value
+      if (!from) return value
+      const parts = value.split(from)
+      // Checked before join: one step can multiply the value many thousand times.
+      assertRenderedLength(value.length + (parts.length - 1) * (to.length - from.length), maxLength)
+      return parts.join(to)
     }
     default:
       return value
   }
 }
 
-export function renderTemplate(template: string, row: SourceRow): string {
-  return template.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_match, expr: string) => {
+export function renderTemplate(
+  template: string,
+  row: SourceRow,
+  maxLength = MAX_FIELD_LENGTH,
+  spend: (characters: number) => void = () => {},
+): string {
+  if (template.length > MAX_TEMPLATE_LENGTH) {
+    throw new Error(`Template is longer than ${MAX_TEMPLATE_LENGTH} characters.`)
+  }
+  let substituted = 0
+  let work = 0
+  const worked = (characters: number) => {
+    work += characters
+    if (work > maxLength * WORK_FACTOR) {
+      throw new TemplateLimitError('Template operations do too much work.')
+    }
+    spend(characters)
+  }
+  // Scanning the template costs time even when it renders to nothing.
+  spend(template.length)
+  // The closing braces are optional in the pattern so an unclosed `{{` is consumed once
+  // instead of being rescanned from every later position, which takes polynomial time.
+  const result = template.replace(/\{\{([^}]*)(\}\})?/g, (match, expr: string, closed?: string) => {
+    if (!closed || !expr) return match
     const [pathRaw, ...ops] = expr.split('|')
+    if (ops.length > MAX_TEMPLATE_OPS) {
+      throw new Error(`Template chains more than ${MAX_TEMPLATE_OPS} operations.`)
+    }
     let value = scalar(getPath(row, pathRaw?.trim()))
-    for (const op of ops) value = applyTransform(value, op.trim())
+    if (ops.length) worked(value.length)
+    for (const op of ops) {
+      value = applyTransform(value, op.trim(), maxLength)
+      assertRenderedLength(value.length, maxLength)
+      worked(value.length)
+    }
+    // Checked while substituting, so many placeholders cannot first build a huge string.
+    substituted += value.length
+    assertRenderedLength(substituted, maxLength)
     return value
   })
+  assertRenderedLength(result.length, maxLength)
+  spend(result.length)
+  return result
+}
+
+/** Field and external-ID templates for one pull, sharing a total budget. */
+export function createRowRenderer(): (template: string, row: SourceRow, field: string) => string {
+  let used = 0
+  const spend = (characters: number) => {
+    used += characters
+    if (used > MAX_PULL_LENGTH) {
+      throw new Error(
+        `Templates rendered more than ${MAX_PULL_LENGTH} characters in this sync. Simplify them.`,
+      )
+    }
+  }
+  return (template, row, field) => {
+    try {
+      return renderTemplate(template, row, MAX_FIELD_LENGTH, spend)
+    } catch (error) {
+      if (!(error instanceof TemplateLimitError)) throw error
+      throw new TemplateLimitError(`field "${field}": ${error.message}`)
+    }
+  }
 }
 
 export function fieldFromPath(row: SourceRow, path: string | undefined | null): string | null {

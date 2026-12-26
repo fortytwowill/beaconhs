@@ -30,6 +30,9 @@ export function ChatMarkdown({ children, className }: { children: string; classN
       <Markdown
         remarkPlugins={[remarkGfm]}
         components={{
+          // Model output can carry text planted in a record; fetching an image it
+          // names would send whatever is in the URL to that server.
+          img: ({ alt }) => <GeneratedValue value={alt} />,
           a: ({ href, children }) => (
             <a href={href} target="_blank" rel="noreferrer">
               <GeneratedValue value={children} />

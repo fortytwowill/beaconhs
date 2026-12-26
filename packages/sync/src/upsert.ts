@@ -8,7 +8,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { materializeIdentityAudienceObligations } from '@beaconhs/compliance'
-import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, like, ne, sql } from 'drizzle-orm'
 import {
   normalizeCatalogDisplayName,
   normalizedCatalogNameSql,
@@ -1302,6 +1302,110 @@ async function createOrgUnit(
   }
 }
 
+// A source can name a unit, or one of its own descendants, as its parent. Storing that
+// would make the hierarchy a loop, so the unit keeps the parent it already has. Other records
+// may free the move later, possibly in a run that does not resend this one, so the wanted
+// parent is kept in the crosswalk hash for applyRefusedParents.
+const REFUSED_PARENT = 'deferred:'
+
+async function parentWouldLoop(tx: Database, unitId: string, parentId: string): Promise<boolean> {
+  // UNION, not UNION ALL: the walk also ends if a loop is already stored.
+  const rows = await tx.execute(sql`
+    WITH RECURSIVE ancestors AS (
+      SELECT id, parent_id FROM org_units WHERE id = ${parentId}
+      UNION
+      SELECT o.id, o.parent_id FROM org_units o JOIN ancestors a ON o.id = a.parent_id
+    )
+    SELECT 1 FROM ancestors WHERE id = ${unitId}
+  `)
+  return rows.length > 0
+}
+
+function refusedParentMessage(name: string): string {
+  return `location "${name}" cannot be placed under itself or one of its sub-locations — parent left unchanged`
+}
+
+async function withoutParentCycle(
+  tx: Database,
+  ctx: UpsertCtx,
+  existing: { id: string; name: string; parentId: string | null },
+  fields: OrgUnitFields,
+  rowHash: string,
+): Promise<{ fields: OrgUnitFields; savedHash: string; refused?: string }> {
+  const accepted = { fields, savedHash: rowHash }
+  if (!fields.parentId || fields.parentId === existing.parentId) return accepted
+  if (!(await parentWouldLoop(tx, existing.id, fields.parentId))) return accepted
+  const refused = refusedParentMessage(existing.name)
+  const kept = { ...fields, parentId: existing.parentId }
+  // A unit named as its own parent can never be applied, so nothing is left to retry.
+  if (fields.parentId === existing.id) {
+    ctx.log('warn', refused)
+    return { fields: kept, savedHash: rowHash, refused }
+  }
+  return { fields: kept, savedHash: `${REFUSED_PARENT}${rowHash}:${fields.parentId}`, refused }
+}
+
+export interface AppliedParent extends UpsertResult {
+  externalId: string
+}
+
+/** Apply refused parents that other records have since made valid. */
+export async function applyRefusedParents(tx: Database, ctx: UpsertCtx): Promise<AppliedParent[]> {
+  let waiting = await tx
+    .select({
+      id: syncCrosswalk.id,
+      externalId: syncCrosswalk.externalId,
+      canonicalId: syncCrosswalk.canonicalId,
+      rowHash: syncCrosswalk.rowHash,
+    })
+    .from(syncCrosswalk)
+    .where(
+      and(
+        eq(syncCrosswalk.connectionId, ctx.connectionId),
+        eq(syncCrosswalk.entity, 'org_unit'),
+        like(syncCrosswalk.rowHash, `${REFUSED_PARENT}%`),
+      ),
+    )
+  const applied: AppliedParent[] = []
+  const names: string[] = []
+  // One move can free another; location trees are a few levels deep.
+  for (let pass = 0; waiting.length > 0 && pass < 10; pass++) {
+    const still: typeof waiting = []
+    names.length = 0
+    for (const link of waiting) {
+      const [rowHash = '', parentId = ''] = link.rowHash.slice(REFUSED_PARENT.length).split(':')
+      const unit = await selectOrgUnit(tx, link.canonicalId)
+      if (!unit) continue
+      if (unit.parentId !== parentId) {
+        const parent = await selectOrgUnit(tx, parentId)
+        if (!parent || (await parentWouldLoop(tx, unit.id, parentId))) {
+          still.push(link)
+          names.push(unit.name)
+          continue
+        }
+        await tx.update(orgUnits).set({ parentId }).where(eq(orgUnits.id, unit.id))
+        const before = snap(unit)
+        const after = { ...before, parentId }
+        applied.push({
+          action: 'updated',
+          externalId: link.externalId,
+          canonicalId: unit.id,
+          rowHash,
+          before,
+          after,
+          diff: diff(before, after),
+        })
+      }
+      await touchCrosswalk(tx, ctx, link.id, rowHash)
+    }
+    const progressed = still.length < waiting.length
+    waiting = still
+    if (!progressed) break
+  }
+  for (const name of names) ctx.log('warn', refusedParentMessage(name))
+  return applied
+}
+
 async function updateOrgUnit(
   tx: Database,
   ctx: UpsertCtx,
@@ -1312,6 +1416,8 @@ async function updateOrgUnit(
   metadata?: JsonRecord,
 ): Promise<UpsertResult> {
   if (!beforeRow) return createOrgUnit(tx, ctx, externalId, fields, rowHash, metadata)
+  const checked = await withoutParentCycle(tx, ctx, beforeRow, fields, rowHash)
+  fields = checked.fields
   const before = snap(beforeRow)
   const after = { ...orgUnitAfter(fields, before, metadata), id: beforeRow.id }
   if (!ctx.dryRun) {
@@ -1319,7 +1425,7 @@ async function updateOrgUnit(
       .update(orgUnits)
       .set(withOrgUnitMetadata(fields, metadata))
       .where(eq(orgUnits.id, beforeRow.id))
-    await linkCrosswalk(tx, ctx, 'org_unit', externalId, beforeRow.id, rowHash)
+    await linkCrosswalk(tx, ctx, 'org_unit', externalId, beforeRow.id, checked.savedHash)
     if (fields.code) ctx.lookups.orgUnitIdByCode.set(fields.code.toLowerCase(), beforeRow.id)
   }
   return {
@@ -1329,6 +1435,7 @@ async function updateOrgUnit(
     before,
     after,
     diff: diff(before, after),
+    message: checked.refused,
   }
 }
 
@@ -1343,6 +1450,8 @@ async function restoreOrgUnitOrConflict(
 ): Promise<UpsertResult | null> {
   const archived = await selectOrgUnitAnyState(tx, link.canonicalId)
   if (!archived || !archived.deletedAt) return null
+  const checked = await withoutParentCycle(tx, ctx, archived, fields, rowHash)
+  fields = checked.fields
   const before = snap(archived)
   const after = { ...orgUnitAfter(fields, before, metadata), id: archived.id }
   if (isManualConflict(ctx, archived, link)) {
@@ -1361,7 +1470,7 @@ async function restoreOrgUnitOrConflict(
       .update(orgUnits)
       .set({ ...withOrgUnitMetadata(fields, metadata), deletedAt: null })
       .where(eq(orgUnits.id, archived.id))
-    await linkCrosswalk(tx, ctx, 'org_unit', externalId, archived.id, rowHash)
+    await linkCrosswalk(tx, ctx, 'org_unit', externalId, archived.id, checked.savedHash)
     if (fields.code) ctx.lookups.orgUnitIdByCode.set(fields.code.toLowerCase(), archived.id)
   }
   return {
@@ -1371,7 +1480,7 @@ async function restoreOrgUnitOrConflict(
     before,
     after,
     diff: diff(before, after),
-    message: 'Restored a locally archived record from the source.',
+    message: checked.refused ?? 'Restored a locally archived record from the source.',
   }
 }
 
@@ -1428,16 +1537,12 @@ async function upsertOrgUnit(
         rowHash,
         metadata,
       )
-      if (restored) {
-        if (!ctx.dryRun && restored.action !== 'conflict') {
-          await touchCrosswalk(tx, ctx, link.id, rowHash)
-        }
-        return restored
-      }
+      if (restored) return restored
       return createOrgUnit(tx, ctx, externalId, fields, rowHash, metadata)
     }
     const linkedFields = await fieldsFor(beforeRow)
-    if (link.rowHash === rowHash) {
+    // A refused parent is retried on its own; rewriting the row would undo local edits.
+    if (link.rowHash === rowHash || link.rowHash.startsWith(`${REFUSED_PARENT}${rowHash}:`)) {
       await touchCrosswalk(tx, ctx, link.id)
       if (linkedFields.code) {
         ctx.lookups.orgUnitIdByCode.set(linkedFields.code.toLowerCase(), link.canonicalId)
@@ -1457,9 +1562,7 @@ async function upsertOrgUnit(
         message: conflictMessage(),
       }
     }
-    const res = await updateOrgUnit(tx, ctx, externalId, beforeRow, linkedFields, rowHash, metadata)
-    if (!ctx.dryRun) await touchCrosswalk(tx, ctx, link.id, rowHash)
-    return res
+    return updateOrgUnit(tx, ctx, externalId, beforeRow, linkedFields, rowHash, metadata)
   }
 
   if (code) {

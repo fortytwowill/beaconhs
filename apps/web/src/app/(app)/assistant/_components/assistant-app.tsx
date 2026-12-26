@@ -38,6 +38,7 @@ import {
 } from 'lucide-react'
 import { Button, EmptyState, cn } from '@beaconhs/ui'
 import { confirmDialog } from '@/lib/confirm'
+import { onAssistantPrompt, takeAssistantPrompt } from '@/lib/assistant/handoff'
 import { MAX_ASSISTANT_PROMPT_CHARS } from '@/lib/assistant/limits'
 import {
   AI_CONVERSATION_SEARCH_MAX_CHARS,
@@ -146,7 +147,7 @@ export function AssistantApp({
   const [loadingShared, setLoadingShared] = useState(false)
   const [sidebarError, setSidebarError] = useState<string | null>(null)
   const [currentId, setCurrentId] = useState<string | null>(activeId)
-  const [input, setInput] = useState('')
+  const [input, setInput] = useState(initialPrompt ?? '')
   const [streaming, setStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -165,7 +166,6 @@ export function AssistantApp({
       (item) => item.id === activeId,
     ) ?? null,
   )
-  const autoSentPrompt = useRef<string | null>(null)
   const readOnly = access === 'shared'
   const canSend = aiEnabled && !readOnly
 
@@ -346,16 +346,16 @@ export function AssistantApp({
     ],
   )
 
-  // Auto-send a prompt passed via ?q= (from the ⌘K launcher) once per distinct
-  // query. Wait for any active turn to finish so navigation cannot drop it.
+  // Send a prompt handed over from inside the app (⌘K, a brief run). ?q= only
+  // fills the composer. A prompt waits for any active turn so it is not dropped.
+  const [handoffs, setHandoffs] = useState(0)
+  useEffect(() => onAssistantPrompt(() => setHandoffs((count) => count + 1)), [])
   useEffect(() => {
-    const prompt = initialPrompt?.trim()
-    if (!prompt || !canSend || streaming || abortRef.current || autoSentPrompt.current === prompt) {
-      return
-    }
-    autoSentPrompt.current = prompt
-    void send(prompt)
-  }, [canSend, initialPrompt, send, streaming])
+    // A saved conversation leaves the prompt for the new chat being navigated to.
+    if (activeId !== null || !canSend || streaming || abortRef.current) return
+    const prompt = takeAssistantPrompt()
+    if (prompt) void send(prompt)
+  }, [activeId, canSend, handoffs, send, streaming])
 
   function stop() {
     abortRef.current?.abort()

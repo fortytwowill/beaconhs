@@ -43,7 +43,9 @@ export function reportCountProjection(
   return {
     compiled: {
       ...compiled,
-      sql: compiled.sql.replace(/^SELECT /, `SELECT ${expressions.join(', ')}, `),
+      // Concatenate: expressions carry tenant field names, and a replacement
+      // string would expand any `$` sequence in them into other parts of the SQL.
+      sql: `SELECT ${expressions.join(', ')}, ${compiled.sql.slice('SELECT '.length)}`,
     },
     fields,
   }

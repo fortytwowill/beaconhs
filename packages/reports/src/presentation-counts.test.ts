@@ -3,6 +3,7 @@ import { compileCustomReport, customReportResult } from '@braedonsaunders/appkit
 import { BEACON_REPORT_CATALOG } from './entities'
 import { extractReportCounts, reportCountProjection } from './presentation-counts'
 import { presentReportResult, validateReportPresentation } from './presentation'
+import { skillAdditionalColumnKey, skillAdditionalReportColumns } from './skill-additional-columns'
 
 it('counts distinct people with identical names without exposing their IDs', () => {
   const catalog = {
@@ -55,6 +56,33 @@ it('counts distinct people with identical names without exposing their IDs', () 
 })
 
 describe('report count projection', () => {
+  it('inserts a counted column expression verbatim when its field name has $ sequences', () => {
+    const fieldKey = "Cost $' and $& and $` and $$ code"
+    const [extra] = skillAdditionalReportColumns('report_skill_assignments', [
+      { key: fieldKey, label: fieldKey, values: [] },
+    ])
+    const catalog = {
+      entities: BEACON_REPORT_CATALOG.entities.map((entity) =>
+        entity.key === 'skill_assignments'
+          ? { ...entity, columns: [...entity.columns, extra!] }
+          : entity,
+      ),
+    }
+    const key = skillAdditionalColumnKey(fieldKey)
+    const original = compileCustomReport(
+      { entity: 'skill_assignments', columns: ['person_name', key] },
+      'tenant-a',
+      catalog,
+    )
+    const { compiled } = reportCountProjection(original, 'skill_assignments', catalog, {
+      version: 1,
+      groupSubtitle: `{{count.${key}}}`,
+    })
+    expect(compiled.sql).toBe(
+      `SELECT ${extra!.expression} AS "__report_count_0", ${original.sql.slice('SELECT '.length)}`,
+    )
+  })
+
   it('leaves ordinary reports unchanged', () => {
     const compiled = compileCustomReport(
       { entity: 'skill_assignments', columns: ['person_name'] },

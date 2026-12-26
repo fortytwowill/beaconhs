@@ -3,18 +3,38 @@
 
 export type CsvParsed = { headers: string[]; rows: Record<string, string>[] }
 
+// Far above a real people, location or equipment file; they bound what one import can
+// make the shared process build.
+export const CSV_MAX_COLUMNS = 500
+export const CSV_MAX_ROWS = 100_000
+export const CSV_MAX_CELLS = 2_000_000
+
 export function parseCsv(text: string, delimiter = ','): CsvParsed {
   const records: string[][] = []
   let field = ''
   let row: string[] = []
   let inQuotes = false
+  let cells = 0
   const pushField = () => {
+    if (row.length >= CSV_MAX_COLUMNS) {
+      throw new Error(`CSV has more than ${CSV_MAX_COLUMNS} columns.`)
+    }
     row.push(field)
     field = ''
   }
   const pushRow = () => {
     pushField()
-    records.push(row)
+    // Blank lines are dropped here so they never accumulate or count toward the limits.
+    if (row.length > 1 || (row[0] ?? '').trim() !== '') {
+      // records[0] is the header.
+      if (records.length > CSV_MAX_ROWS) throw new Error(`CSV has more than ${CSV_MAX_ROWS} rows.`)
+      // A data row costs at least one cell per header, and more if it is wider.
+      cells += Math.max(row.length, records[0]?.length ?? 0)
+      if (cells > CSV_MAX_CELLS) {
+        throw new Error(`CSV has more than ${CSV_MAX_CELLS} cells.`)
+      }
+      records.push(row)
+    }
     row = []
   }
   const s = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
@@ -43,13 +63,10 @@ export function parseCsv(text: string, delimiter = ','): CsvParsed {
   }
   if (field.length > 0 || row.length > 0) pushRow()
 
-  const nonEmpty = records.filter(
-    (r) => r.length > 1 || (r.length === 1 && (r[0] ?? '').trim() !== ''),
-  )
-  const headerRow = nonEmpty[0]
+  const headerRow = records[0]
   if (!headerRow) return { headers: [], rows: [] }
   const headers = headerRow.map((h) => h.trim())
-  const rows = nonEmpty.slice(1).map((r) => {
+  const rows = records.slice(1).map((r) => {
     const obj: Record<string, string> = {}
     headers.forEach((h, idx) => {
       obj[h] = (r[idx] ?? '').trim()

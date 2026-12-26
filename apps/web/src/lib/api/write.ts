@@ -125,6 +125,19 @@ function hasOwn<T extends object, K extends PropertyKey>(
   return Object.prototype.hasOwnProperty.call(value, key)
 }
 
+/**
+ * Parse a PATCH body. A `.partial()` schema still fills every `.default()`, so
+ * only the keys the caller sent are kept; the rest of the record is left alone.
+ */
+function parsePatch<T extends z.ZodType<object>>(schema: T, raw: unknown): z.output<T> {
+  const parsed = schema.safeParse(raw)
+  if (!parsed.success) throw validationError(parsed.error)
+  const sent = raw as object
+  return Object.fromEntries(
+    Object.entries(parsed.data).filter(([key]) => Object.hasOwn(sent, key)),
+  ) as z.output<T>
+}
+
 function assertPatchNotEmpty(patch: Record<string, unknown>): void {
   if (Object.keys(patch).length === 0) {
     throw ApiError.invalid('At least one editable field is required')
@@ -344,9 +357,7 @@ const incidentPatch = incidentCreate.partial().extend({
 })
 
 async function updateIncident(ctx: RequestContext, id: string, raw: unknown): Promise<WriteResult> {
-  const parsed = incidentPatch.safeParse(raw)
-  if (!parsed.success) throw validationError(parsed.error)
-  const b = parsed.data
+  const b = parsePatch(incidentPatch, raw)
 
   const result = await ctx.db(async (tx) => {
     const [before] = await tx.select().from(incidents).where(eq(incidents.id, id)).limit(1)
@@ -666,9 +677,7 @@ async function updateCorrectiveAction(
   id: string,
   raw: unknown,
 ): Promise<WriteResult> {
-  const parsed = correctiveActionPatch.safeParse(raw)
-  if (!parsed.success) throw validationError(parsed.error)
-  const b = parsed.data
+  const b = parsePatch(correctiveActionPatch, raw)
 
   const result = await ctx.db(async (tx) => {
     const [before] = await tx
@@ -1005,9 +1014,7 @@ async function updateInspection(
   id: string,
   raw: unknown,
 ): Promise<WriteResult> {
-  const parsed = inspectionPatch.safeParse(raw)
-  if (!parsed.success) throw validationError(parsed.error)
-  const b = parsed.data
+  const b = parsePatch(inspectionPatch, raw)
 
   const result = await ctx.db(async (tx) => {
     const before = await lockInspectionRecordForMutation(tx, ctx.tenantId, id)
@@ -1359,9 +1366,7 @@ async function createDocument(ctx: RequestContext, raw: unknown): Promise<WriteR
 }
 
 async function updateDocument(ctx: RequestContext, id: string, raw: unknown): Promise<WriteResult> {
-  const parsed = documentPatch.safeParse(raw)
-  if (!parsed.success) throw validationError(parsed.error)
-  const b = parsed.data
+  const b = parsePatch(documentPatch, raw)
 
   let updated: typeof documents.$inferSelect | undefined
   try {
@@ -1647,9 +1652,7 @@ async function updateEquipment(
   id: string,
   raw: unknown,
 ): Promise<WriteResult> {
-  const parsed = equipmentPatch.safeParse(raw)
-  if (!parsed.success) throw validationError(parsed.error)
-  const b = parsed.data
+  const b = parsePatch(equipmentPatch, raw)
 
   const result = await ctx.db(async (tx) => {
     const [before] = await tx
@@ -1969,9 +1972,7 @@ function ppeResult(row: typeof ppeItems.$inferSelect): WriteResult {
 const ppePatch = ppeCreate.partial()
 
 async function updatePpe(ctx: RequestContext, id: string, raw: unknown): Promise<WriteResult> {
-  const parsed = ppePatch.safeParse(raw)
-  if (!parsed.success) throw validationError(parsed.error)
-  const b = parsed.data
+  const b = parsePatch(ppePatch, raw)
 
   const result = await ctx.db(async (tx) => {
     const [before] = await tx
@@ -2230,9 +2231,7 @@ async function updateTrainingRecord(
   id: string,
   raw: unknown,
 ): Promise<WriteResult> {
-  const parsed = trainingRecordPatch.safeParse(raw)
-  if (!parsed.success) throw validationError(parsed.error)
-  const b = parsed.data
+  const b = parsePatch(trainingRecordPatch, raw)
 
   const result = await ctx.db(async (tx) => {
     const [before] = await tx

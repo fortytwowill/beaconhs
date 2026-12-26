@@ -6,7 +6,15 @@
 
 import { connectDb, type DbConn, type DbKind } from '../db-drivers'
 import type { CanonicalRecord, Connector, ConnectorRunContext, SyncEntityKey } from '../types'
-import { datePart, hashRow, numPart, orgLevel, renderTemplate, splitName } from '../transform'
+import {
+  createRowRenderer,
+  datePart,
+  hashRow,
+  numPart,
+  orgLevel,
+  splitName,
+  TemplateLimitError,
+} from '../transform'
 
 type FieldValues = Record<string, string>
 
@@ -130,10 +138,17 @@ function personStatus(
   return undefined
 }
 
-function fieldValue(row: Record<string, unknown>, m: EntityMapping, field: string): string | null {
+type Render = ReturnType<typeof createRowRenderer>
+
+function fieldValue(
+  row: Record<string, unknown>,
+  m: EntityMapping,
+  field: string,
+  render: Render,
+): string | null {
   const templated = m.values?.[field]
   if (templated != null) {
-    const rendered = renderTemplate(String(templated), row).trim()
+    const rendered = render(String(templated), row, field).trim()
     return rendered === '' ? null : rendered
   }
   return val(row, m.columns?.[field])
@@ -163,9 +178,14 @@ function cursorValue(row: Record<string, unknown>, m: EntityMapping): unknown {
   return v == null || v === '' ? undefined : v
 }
 
-function externalId(row: Record<string, unknown>, m: EntityMapping, fallback: string): string {
+function externalId(
+  row: Record<string, unknown>,
+  m: EntityMapping,
+  fallback: string,
+  render: Render,
+): string {
   if (m.externalIdTemplate?.trim()) {
-    const rendered = renderTemplate(m.externalIdTemplate, row).trim()
+    const rendered = render(m.externalIdTemplate, row, 'external ID').trim()
     if (rendered) return rendered
   }
   return (m.idColumn ? val(row, m.idColumn) : null) || fallback
@@ -182,8 +202,9 @@ function mapRow(
   entity: SyncEntityKey,
   m: EntityMapping,
   row: Record<string, unknown>,
+  render: Render,
 ): CanonicalRecord | null {
-  const g = (f: string) => fieldValue(row, m, f)
+  const g = (f: string) => fieldValue(row, m, f, render)
   switch (entity) {
     case 'people': {
       const fullName = g('fullName')
@@ -209,7 +230,12 @@ function mapRow(
       if (!data.firstName && !data.lastName) return null
       return {
         entity: 'people',
-        externalId: externalId(row, m, data.externalEmployeeId || data.employeeNo || hashRow(row)),
+        externalId: externalId(
+          row,
+          m,
+          data.externalEmployeeId || data.employeeNo || hashRow(row),
+          render,
+        ),
         data,
       }
     }
@@ -236,7 +262,7 @@ function mapRow(
       if (!data.name) return null
       return {
         entity: 'org_unit',
-        externalId: externalId(row, m, data.code || hashRow(row)),
+        externalId: externalId(row, m, data.code || hashRow(row), render),
         data,
       }
     }
@@ -250,7 +276,7 @@ function mapRow(
       if (!data.assetTag) return null
       return {
         entity: 'equipment',
-        externalId: externalId(row, m, data.assetTag || hashRow(row)),
+        externalId: externalId(row, m, data.assetTag || hashRow(row), render),
         data,
       }
     }
@@ -270,7 +296,7 @@ function mapRow(
       if (!data.name || !data.customerExternalId) return null
       return {
         entity: 'contact',
-        externalId: externalId(row, m, hashRow(row)),
+        externalId: externalId(row, m, hashRow(row), render),
         data,
       }
     }
@@ -374,10 +400,12 @@ export const databaseConnector: Connector = {
       throw new Error('No table mappings configured.')
     }
     const conn = await open(ctx)
+    const render = createRowRenderer()
     const out: CanonicalRecord[] = []
     const nextCursor: Record<string, unknown> = { ...(ctx.since ?? {}) }
     let hasCursorMapping = false
     let usedCursor = false
+    let skipped = false
     try {
       for (const entity of entities) {
         const entityMappings = mappingList(mappings, entity)
@@ -392,9 +420,16 @@ export const databaseConnector: Connector = {
           ctx.log('info', `${entity}/${label}: ${q}`)
           const rows = await conn.query(q)
           ctx.log('info', `${entity}/${label}: ${rows.length} row(s)`)
-          for (const row of rows) {
-            const rec = mapRow(entity, m, row)
-            if (rec) out.push(rec)
+          for (const [position, row] of rows.entries()) {
+            try {
+              const rec = mapRow(entity, m, row, render)
+              if (rec) out.push(rec)
+            } catch (e) {
+              if (!(e instanceof TemplateLimitError)) throw e
+              const id = val(row, m.idColumn) ?? `#${position + 1}`
+              ctx.log('warn', `${entity}/${label}: skipped row "${id.slice(0, 100)}", ${e.message}`)
+              skipped = true
+            }
             const cv = cursorValue(row, m)
             if (cv != null) nextCursor[key] = maxCursorValue(nextCursor[key], cv)
           }
@@ -405,8 +440,10 @@ export const databaseConnector: Connector = {
     }
     return {
       records: out,
-      nextCursor: hasCursorMapping ? nextCursor : undefined,
-      mode: hasCursorMapping && usedCursor ? 'incremental' : 'full',
+      // Hold the cursor past a skipped row too, so it is pulled again once the template is fixed.
+      nextCursor: hasCursorMapping && !skipped ? nextCursor : undefined,
+      // A skipped row is missing from the snapshot, so nothing may be archived as absent.
+      mode: skipped || (hasCursorMapping && usedCursor) ? 'incremental' : 'full',
       authoritativeEntities: entities,
     }
   },

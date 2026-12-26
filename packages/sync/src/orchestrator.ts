@@ -20,6 +20,7 @@ import {
   archiveMissingRecords,
   loadLookups,
   upsertRecord,
+  applyRefusedParents,
   type SyncOwnershipMode,
   type UpsertResult,
 } from './upsert'
@@ -330,7 +331,7 @@ export async function runSync(args: RunSyncArgs): Promise<RunSyncResult> {
 
   async function recordChange(
     tx: Database,
-    rec: CanonicalRecord,
+    rec: Pick<CanonicalRecord, 'entity' | 'externalId'>,
     res: UpsertResult | { action: 'failed'; message: string },
   ) {
     if (!runId) return
@@ -424,6 +425,27 @@ export async function runSync(args: RunSyncArgs): Promise<RunSyncResult> {
         s.failed++
       }
       log('error', `Batch failed: ${errMsg(e)}`)
+    }
+  }
+
+  // A refused parent can become valid once other records have moved, in this run or a later one.
+  if (!dryRun) {
+    try {
+      await withTenant(db, tenantId, async (tx) => {
+        const applied = await applyRefusedParents(tx, {
+          tenantId,
+          connectionId,
+          sourceSystem: conn.connectorKey,
+          lookups,
+          log,
+          ownershipMode: policy.ownership,
+        })
+        for (const result of applied) {
+          await recordChange(tx, { entity: 'org_unit', externalId: result.externalId }, result)
+        }
+      })
+    } catch (e) {
+      log('error', `Retrying refused location moves failed: ${errMsg(e)}`)
     }
   }
 

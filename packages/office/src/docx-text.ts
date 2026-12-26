@@ -1,4 +1,4 @@
-import JSZip from 'jszip'
+import { openDocx } from './docx-zip'
 
 // The visible wording of a DOCX: every text run in the body, headers,
 // footers, footnotes and endnotes, in package order, with whitespace
@@ -6,7 +6,7 @@ import JSZip from 'jszip'
 // files compare equal when a reader would see the same words.
 
 const WORDING_PARTS = /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/
-const TEXT_RUN = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:(tab|br|cr)\b[^>]*\/>|<\/w:p>/g
+const TEXT_RUN = /<w:t(?:\s[^<>]*)?>([^<]*)<\/w:t>|<w:(tab|br|cr)\b[^<>]*\/>|<\/w:p>/g
 
 function decodeXmlEntities(text: string): string {
   return text
@@ -30,13 +30,13 @@ function partWording(xml: string): string {
 
 /** Normalized reader-visible wording of a DOCX package. */
 export async function docxWording(bytes: Buffer): Promise<string> {
-  const zip = await JSZip.loadAsync(bytes)
+  const { zip, read } = await openDocx(bytes)
   const parts = Object.keys(zip.files)
     .filter((path) => WORDING_PARTS.test(path))
     .sort()
   let text = ''
   for (const path of parts) {
-    const xml = await zip.file(path)?.async('string')
+    const xml = await read(path)
     if (xml) text += ` ${partWording(xml)}`
   }
   return text.replace(/\s+/g, ' ').trim()

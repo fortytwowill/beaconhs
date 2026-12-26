@@ -13,6 +13,9 @@ import {
   numPart,
   orgLevel,
   renderTemplate,
+  createRowRenderer,
+  TemplateLimitError,
+  MAX_BODY_LENGTH,
   splitName,
   type SourceRow,
 } from '../transform'
@@ -83,10 +86,12 @@ function rowsAt(payload: unknown, path: string | undefined): SourceRow[] {
   return value.filter((row): row is SourceRow => Boolean(row && typeof row === 'object'))
 }
 
-function field(row: SourceRow, mapping: Mapping, key: string): string | null {
+type Render = ReturnType<typeof createRowRenderer>
+
+function field(row: SourceRow, mapping: Mapping, key: string, render: Render): string | null {
   const template = mapping.values?.[key]
   if (template != null) {
-    const rendered = renderTemplate(String(template), row).trim()
+    const rendered = render(String(template), row, key).trim()
     return rendered === '' ? null : rendered
   }
   return fieldFromPath(row, mapping.columns?.[key])
@@ -119,14 +124,15 @@ function externalId(
   cfg: HttpJsonConfig,
   mapping: Mapping,
   fallback: string,
+  render: Render,
 ): string {
   if (cfg.externalIdTemplate?.trim()) {
-    const rendered = renderTemplate(cfg.externalIdTemplate, row).trim()
+    const rendered = render(cfg.externalIdTemplate, row, 'external ID').trim()
     if (rendered) return rendered
   }
   const direct = fieldFromPath(row, cfg.idPath)
   if (direct) return direct
-  const mapped = field(row, mapping, 'externalId')
+  const mapped = field(row, mapping, 'externalId', render)
   return mapped || fallback
 }
 
@@ -135,8 +141,9 @@ function mapRow(
   cfg: HttpJsonConfig,
   mapping: Mapping,
   row: SourceRow,
+  render: Render,
 ): CanonicalRecord | null {
-  const g = (key: string) => field(row, mapping, key)
+  const g = (key: string) => field(row, mapping, key, render)
   switch (entity) {
     case 'contact':
       return null // not mapped by this connector
@@ -166,6 +173,7 @@ function mapRow(
           cfg,
           mapping,
           data.externalEmployeeId || data.employeeNo || hashRow(row),
+          render,
         ),
         data,
       }
@@ -193,7 +201,7 @@ function mapRow(
       if (!data.name) return null
       return {
         entity: 'org_unit',
-        externalId: externalId(row, cfg, mapping, data.code || hashRow(row)),
+        externalId: externalId(row, cfg, mapping, data.code || hashRow(row), render),
         data,
       }
     }
@@ -210,7 +218,7 @@ function mapRow(
       if (!data.assetTag) return null
       return {
         entity: 'equipment',
-        externalId: externalId(row, cfg, mapping, data.assetTag || hashRow(row)),
+        externalId: externalId(row, cfg, mapping, data.assetTag || hashRow(row), render),
         data,
       }
     }
@@ -245,7 +253,7 @@ async function fetchJson(
   const method = (cfg.method ?? 'GET').toUpperCase() as HttpMethod
   const body =
     method === 'POST' && cfg.bodyTemplate?.trim()
-      ? renderTemplate(cfg.bodyTemplate, { cursor: cursor ?? '' })
+      ? renderTemplate(cfg.bodyTemplate, { cursor: cursor ?? '' }, MAX_BODY_LENGTH)
       : undefined
   if (body) headers['Content-Type'] = headers['Content-Type'] ?? 'application/json'
 
@@ -346,19 +354,28 @@ export const httpJsonConnector: Connector = {
       throw new Error('No target entity selected.')
     }
     const mapping = parseMapping(cfg.mappingJson)
+    const render = createRowRenderer()
     const out: CanonicalRecord[] = []
     let cursor = cursorText(ctx.since?.default)
     let nextCursor: string | null = null
     let truncated = false
+    let skipped = false
     const maxPages = Math.max(1, Math.min(Number(cfg.maxPages ?? 1) || 1, 50))
 
     for (let page = 0; page < maxPages; page++) {
       const payload = await fetchJson(cfg, ctx, cursor)
       const rows = rowsAt(payload, cfg.recordsPath)
       ctx.log('info', `HTTP JSON page ${page + 1}: ${rows.length} row(s)`)
-      for (const row of rows) {
-        const rec = mapRow(entity, cfg, mapping, row)
-        if (rec) out.push(rec)
+      for (const [position, row] of rows.entries()) {
+        try {
+          const rec = mapRow(entity, cfg, mapping, row, render)
+          if (rec) out.push(rec)
+        } catch (e) {
+          if (!(e instanceof TemplateLimitError)) throw e
+          const id = fieldFromPath(row, cfg.idPath) ?? `#${position + 1}`
+          ctx.log('warn', `Page ${page + 1}: skipped row "${id.slice(0, 100)}", ${e.message}`)
+          skipped = true
+        }
       }
       nextCursor = cfg.nextCursorPath ? cursorText(getPath(payload, cfg.nextCursorPath)) : null
       if (!nextCursor || nextCursor === cursor) break
@@ -381,7 +398,8 @@ export const httpJsonConnector: Connector = {
     return {
       records: out,
       nextCursor: nextCursor ? { default: nextCursor } : undefined,
-      mode: ctx.since?.default || truncated ? 'incremental' : 'full',
+      // A skipped row is missing from the snapshot, so nothing may be archived as absent.
+      mode: ctx.since?.default || truncated || skipped ? 'incremental' : 'full',
       authoritativeEntities: [entity],
     }
   },

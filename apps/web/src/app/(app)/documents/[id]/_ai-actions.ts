@@ -25,6 +25,8 @@ import { canPublishDocument } from '@/lib/document-authoring-policy'
 import { isUuid } from '@/lib/list-params'
 
 const SCOPE = 'documents.editor'
+const LINKS_WOULD_BE_LOST =
+  'This document has file links or linked images that an AI edit would remove. Make this change in the document editor instead.'
 const MAX_STORED_MESSAGES = 100
 const MAX_TURN_MESSAGES = 40
 const MAX_MESSAGE_LENGTH = 24_000
@@ -297,6 +299,9 @@ export async function runDocumentAiTurn(
     return (await sofficeConvert(docx, 'document.docx', 'txt:Text')).toString('utf8')
   }
 
+  // A tool that throws is only reported to the model, which may then rewrite the
+  // whole document, so the refusal also stops later writes and ends the turn.
+  let linksAtRisk = false
   const aiConfig = await getTenantAiConfig(ctx)
   try {
     const result = await runDocAgent(aiConfig, {
@@ -308,9 +313,20 @@ export async function runDocumentAiTurn(
         editDocument: async (edits) => {
           const docx = await readMasterDocx()
           if (!docx) return edits.map((e) => ({ find: e.find, count: 0 }))
-          const fodt = (await sofficeConvert(docx, 'document.docx', 'fodt')).toString('utf8')
+          let dropped = false
+          const fodt = (
+            await sofficeConvert(docx, 'document.docx', 'fodt', {
+              onDroppedLinks: () => {
+                dropped = true
+              },
+            })
+          ).toString('utf8')
           const { fodt: edited, results } = replaceTextInFodt(fodt, edits)
           if (results.some((r) => r.count > 0)) {
+            if (dropped) {
+              linksAtRisk = true
+              throw new Error(LINKS_WOULD_BE_LOST)
+            }
             const next = await sofficeConvert(
               Buffer.from(edited, 'utf8'),
               'document.fodt',
@@ -321,6 +337,7 @@ export async function runDocumentAiTurn(
           return results
         },
         writeDocument: async (html) => {
+          if (linksAtRisk) throw new Error(LINKS_WOULD_BE_LOST)
           const safe = sanitizeDocumentHtml(html)
           const page = `<!doctype html><html><head><meta charset="utf-8"></head><body>${safe}</body></html>`
           const docx = await sofficeConvert(
@@ -332,6 +349,7 @@ export async function runDocumentAiTurn(
         },
       },
     })
+    if (linksAtRisk) return { ok: false, error: LINKS_WOULD_BE_LOST }
     return { ok: true, ...result }
   } catch (err) {
     if (err instanceof AIDisabledError) {

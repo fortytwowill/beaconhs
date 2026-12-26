@@ -29,6 +29,12 @@ const MAX_LIMIT = 50_000
 const MAX_TREE_DEPTH = 5
 const MAX_TREE_RULES = 60
 const ALIAS_RE = /^[a-z][a-z0-9_]{0,40}$/
+// Every source multiplies database work, and LIMIT does not bound an aggregate's
+// input. The studio builds two spine dimensions and one fact.
+const MAX_SPINE_DIMENSIONS = 4
+const MAX_SPINE_FACTS = 8
+const MAX_JOINED_SOURCES = 12
+const TOO_MANY_JOINED = `A query takes at most ${MAX_JOINED_SOURCES} joined sources and metrics`
 
 const OP_SET = new Set<string>(REPORT_FILTER_OPERATORS)
 
@@ -165,8 +171,14 @@ const zSpineFact = z.object({
 })
 
 const zSpine = z.object({
-  dimensions: z.array(zSpineSource).min(1),
-  facts: z.array(zSpineFact).optional(),
+  dimensions: z
+    .array(zSpineSource)
+    .min(1)
+    .max(MAX_SPINE_DIMENSIONS, `A spine takes at most ${MAX_SPINE_DIMENSIONS} dimensions`),
+  facts: z
+    .array(zSpineFact)
+    .max(MAX_SPINE_FACTS, `A spine takes at most ${MAX_SPINE_FACTS} facts`)
+    .optional(),
 })
 
 const zStage = z.object({
@@ -174,8 +186,8 @@ const zStage = z.object({
   filter: zRuleGroup.nullish(),
   aggregations: z.array(zAnyMeasure).optional(),
   breakouts: z.array(zBreakout).optional(),
-  joinedSources: z.array(zJoinedSource).optional(),
-  metricRefs: z.array(zMetricRef).optional(),
+  joinedSources: z.array(zJoinedSource).max(MAX_JOINED_SOURCES, TOO_MANY_JOINED).optional(),
+  metricRefs: z.array(zMetricRef).max(MAX_JOINED_SOURCES, TOO_MANY_JOINED).optional(),
   spine: zSpine.optional(),
   columns: z.array(z.string()).optional(),
   orderBy: z.array(z.object({ ref: z.string(), direction: z.enum(['asc', 'desc']) })).optional(),
@@ -556,6 +568,9 @@ export function parseBhqlQuery(raw: unknown, entityMap: Record<string, ReportEnt
   const breakouts = stage.breakouts ?? []
   const columns = stage.columns ?? []
   const joinedSources = stage.joinedSources ?? []
+  // Metric references expand into joined sources, so both share one limit.
+  if (joinedSources.length + (stage.metricRefs?.length ?? 0) > MAX_JOINED_SOURCES)
+    fail(TOO_MANY_JOINED)
 
   // Aliases unique + slug-safe across breakouts ∪ measures.
   const aliases = new Set<string>()

@@ -11,18 +11,18 @@ export function compileBuilderHtml(sourceHtml: string): {
   errors: string[]
 } {
   if (!sourceHtml.trim()) return { html: '', sanitizedSource: '', errors: [] }
-  // Checked on the raw source: sanitizing parses the HTML and would silently
-  // hoist these out of the table, doubling the row's cells.
-  const stray = findTableStructureBlockHelpers(sourceHtml)
-  if (stray.length > 0)
-    return {
-      html: '',
-      sanitizedSource: '',
-      errors: [
-        `${stray[0]} sits between table cells, where it cannot be kept. Put it inside a cell, or use a row with data-if / data-each.`,
-      ],
-    }
   try {
+    // Checked on the raw source: sanitizing parses the HTML and would silently
+    // hoist these out of the table, doubling the row's cells.
+    const stray = findTableStructureBlockHelpers(sourceHtml)
+    if (stray.length > 0)
+      return {
+        html: '',
+        sanitizedSource: '',
+        errors: [
+          `${stray[0]} sits between table cells, where it cannot be kept. Put it inside a cell, or use a row with data-if / data-each.`,
+        ],
+      }
     const sanitizedSource = sanitizeEmailHtml(sourceHtml)
     return { html: expandRepeatMarkers(sanitizedSource), sanitizedSource, errors: [] }
   } catch (e) {

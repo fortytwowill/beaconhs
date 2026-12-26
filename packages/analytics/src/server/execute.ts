@@ -4,7 +4,7 @@
 // tenant GUC — RLS stays the only tenancy boundary, exactly like the report
 // executor it mirrors.
 
-import { and, eq, isNull } from 'drizzle-orm'
+import { and, eq, isNull, sql } from 'drizzle-orm'
 import type { Database } from '@beaconhs/db'
 import { insightCards, type BhqlMeasure, type BhqlPivot, type BhqlQuery } from '@beaconhs/db/schema'
 import { extractRows } from '@beaconhs/db'
@@ -24,6 +24,8 @@ import { compileBhql, type CompiledBhql } from './compile'
 
 /** Wide pivots become unrenderable DOM; cap distinct column tuples. */
 const MAX_PIVOT_COLUMNS = 500
+/** Tighter than the role's limit: a card query holds a shared connection. */
+const STATEMENT_TIMEOUT = '30s'
 
 function isoDate(d: Date): string {
   return d.toISOString().slice(0, 10)
@@ -108,6 +110,8 @@ export async function runBhql(
     parsed = parseBhqlQuery(await resolveMetricRefs(tx, parsed), entityMap)
   }
   const compiled = compileBhql(parsed, { ...opts, entityMap })
+  // Transaction-local, so it never outlives the caller's transaction.
+  await tx.execute(sql`SELECT set_config('statement_timeout', ${STATEMENT_TIMEOUT}, true)`)
   const raw = (await tx.execute(compiled.sql)) as unknown
   const dataRows = extractRows(raw)
   const flat = assembleFlat(compiled, dataRows)

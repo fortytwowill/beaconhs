@@ -42,6 +42,7 @@ import { SortableTh } from '@/components/sortable-th'
 import { Pagination } from '@/components/pagination'
 import { ListPageLayout } from '@/components/page-layout'
 import { LocationsSubNav } from '@/components/locations-sub-nav'
+import { countSitesByRoot } from './_site-counts'
 
 export async function generateMetadata() {
   const tGenerated = await getGeneratedTranslations()
@@ -120,33 +121,7 @@ export default async function LocationsPage({
       }
 
       // Sites: direct children OR grandchildren via project.
-      // Walk via recursive CTE to count descendants where level='site'.
-      // Drizzle's sql tag binds arrays as single params which Postgres
-      // can't parse, so we expand the ID list via sql.join.
-      const siteRows =
-        customerIds.length === 0
-          ? []
-          : await tx.execute<{ root_id: string; cnt: string }>(sql`
-            WITH RECURSIVE descendants AS (
-              SELECT id, parent_id, id AS root_id, level
-              FROM org_units
-              WHERE id IN (${sql.join(
-                customerIds.map((id) => sql`${id}`),
-                sql`, `,
-              )})
-              UNION ALL
-              SELECT o.id, o.parent_id, d.root_id, o.level
-              FROM org_units o
-              INNER JOIN descendants d ON o.parent_id = d.id
-            )
-            SELECT root_id, COUNT(*)::text AS cnt
-            FROM descendants
-            WHERE level = 'site'
-            GROUP BY root_id
-          `)
-      for (const r of siteRows as unknown as { root_id: string; cnt: string }[]) {
-        siteCounts.set(r.root_id, Number(r.cnt))
-      }
+      for (const [id, n] of await countSitesByRoot(tx, customerIds)) siteCounts.set(id, n)
 
       // Contacts directly on the customer org_unit
       const contactRows = await tx

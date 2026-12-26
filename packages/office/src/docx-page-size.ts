@@ -1,4 +1,4 @@
-import JSZip from 'jszip'
+import { openDocx } from './docx-zip'
 import { xmlElements, rewriteXmlElements } from './xml-elements'
 
 // Every source document in a book should be the same paper. Imported masters
@@ -21,7 +21,7 @@ export type DocxPageSize = keyof typeof PAGE_TWIPS
 
 /** The page size a DOCX's first section declares, if it matches a known one. */
 export function readDocxPageSize(documentXml: string): DocxPageSize | 'other' | null {
-  const match = /<w:pgSz\b[^>]*\/>/.exec(documentXml)
+  const match = /<w:pgSz\b[^<>]*\/>/.exec(documentXml)
   if (!match) return null
   const width = Number(/w:w="(\d+)"/.exec(match[0])?.[1] ?? NaN)
   const height = Number(/w:h="(\d+)"/.exec(match[0])?.[1] ?? NaN)
@@ -48,7 +48,7 @@ export function readDocxPageSize(documentXml: string): DocxPageSize | 'other' | 
  */
 export function setPageSizeInDocumentXml(documentXml: string, size: DocxPageSize): string {
   const target = PAGE_TWIPS[size]
-  return documentXml.replace(/<w:pgSz\b[^>]*\/>/g, (tag) => {
+  return documentXml.replace(/<w:pgSz\b[^<>]*\/>/g, (tag) => {
     const width = Number(/w:w="(\d+)"/.exec(tag)?.[1] ?? NaN)
     const height = Number(/w:h="(\d+)"/.exec(tag)?.[1] ?? NaN)
     const landscape = /w:orient="landscape"/.test(tag) || (width > height && Number.isFinite(width))
@@ -72,7 +72,7 @@ export function clampMarginsInDocumentXml(documentXml: string, size: DocxPageSiz
   const width = PAGE_TWIPS[size].width
   // A section must keep at least this much for text, in twips (about 2 inches).
   const minimumMeasure = 2880
-  return documentXml.replace(/<w:pgMar\b[^>]*\/>/g, (tag) => {
+  return documentXml.replace(/<w:pgMar\b[^<>]*\/>/g, (tag) => {
     const left = Number(/w:left="(\d+)"/.exec(tag)?.[1] ?? NaN)
     const right = Number(/w:right="(\d+)"/.exec(tag)?.[1] ?? NaN)
     if (!Number.isFinite(left) || !Number.isFinite(right)) return tag
@@ -92,10 +92,9 @@ export function clampMarginsInDocumentXml(documentXml: string, size: DocxPageSiz
  * section they belong to, so nothing else needs touching.
  */
 export async function setDocxPageSize(docx: Buffer, size: DocxPageSize): Promise<Buffer> {
-  const zip = await JSZip.loadAsync(docx)
-  const entry = zip.file('word/document.xml')
-  if (!entry) throw new Error('Not a Word document: word/document.xml is missing')
-  const documentXml = await entry.async('string')
+  const { zip, read } = await openDocx(docx)
+  const documentXml = await read('word/document.xml')
+  if (documentXml === null) throw new Error('Not a Word document: word/document.xml is missing')
   if (readDocxPageSize(documentXml) === size) return docx
 
   const rewritten = clampMarginsInDocumentXml(setPageSizeInDocumentXml(documentXml, size), size)
@@ -195,7 +194,7 @@ export function scaleRunSizes(xml: string, factor: number): string {
 /** Give every section the same margins. */
 export function setMarginsInDocumentXml(documentXml: string): string {
   return documentXml.replace(
-    /<w:pgMar\b[^>]*\/>/g,
+    /<w:pgMar\b[^<>]*\/>/g,
     `<w:pgMar w:top="${STANDARD_MARGIN_TWIPS}" w:right="${STANDARD_MARGIN_TWIPS}" ` +
       `w:bottom="${STANDARD_MARGIN_TWIPS}" w:left="${STANDARD_MARGIN_TWIPS}" ` +
       `w:header="${STANDARD_HEADER_TWIPS}" w:footer="${STANDARD_HEADER_TWIPS}" w:gutter="0"/>`,
@@ -232,13 +231,11 @@ export async function normalizeDocxTypography(
     indentReduceTwips?: number
   } = {},
 ): Promise<Buffer> {
-  const zip = await JSZip.loadAsync(docx)
-  const entry = zip.file('word/document.xml')
-  if (!entry) throw new Error('Not a Word document: word/document.xml is missing')
-  const documentXml = await entry.async('string')
+  const { zip, read } = await openDocx(docx)
+  const documentXml = await read('word/document.xml')
+  if (documentXml === null) throw new Error('Not a Word document: word/document.xml is missing')
 
-  const stylesEntryForSize = zip.file('word/styles.xml')
-  const stylesForSize = stylesEntryForSize ? await stylesEntryForSize.async('string') : null
+  const stylesForSize = await read('word/styles.xml')
   const mode = modalRunSize(documentXml, defaultRunSize(stylesForSize))
   const factor =
     options.sizeFactor !== undefined
@@ -279,15 +276,14 @@ export async function normalizeDocxTypography(
  * 13 → 12 → 13 → 12. Structure converges in a single pass.
  */
 export async function isNormalizedDocx(docx: Buffer, size: DocxPageSize): Promise<boolean> {
-  const entry = (await JSZip.loadAsync(docx)).file('word/document.xml')
-  if (!entry) return false
-  const documentXml = await entry.async('string')
+  const documentXml = await (await openDocx(docx)).read('word/document.xml')
+  if (documentXml === null) return false
   if (readDocxPageSize(documentXml) !== size) return false
 
   if (addTableBordersInDocumentXml(documentXml) !== documentXml) return false
   if (fitTablesToMeasure(documentXml, size) !== documentXml) return false
 
-  const margins = documentXml.match(/<w:pgMar\b[^>]*\/>/g) ?? []
+  const margins = documentXml.match(/<w:pgMar\b[^<>]*\/>/g) ?? []
   if (margins.length === 0) return false
   return margins.every((tag) =>
     (['top', 'right', 'bottom', 'left'] as const).every(
@@ -344,7 +340,7 @@ function spacerParagraph(spacerTwips: number): string {
 
 /** The blank strip the spacer must add, in twips, for a band of `bandPt`. */
 function spacerTwipsFor(documentXml: string, bandPt: number): number {
-  const top = Number(/<w:pgMar\b[^>]*\bw:top="(-?\d+)"/.exec(documentXml)?.[1] ?? NaN)
+  const top = Number(/<w:pgMar\b[^<>]*\bw:top="(-?\d+)"/.exec(documentXml)?.[1] ?? NaN)
   const margin = Number.isFinite(top) ? top : STANDARD_MARGIN_TWIPS
   return Math.max(0, Math.round(bandPt * 20) - margin)
 }
@@ -355,7 +351,7 @@ const SPACER =
 
 function withSpacer(documentXml: string, bandPt: number): string {
   const stripped = documentXml.replace(SPACER, '')
-  const body = /<w:body(?:\s[^>]*)?>/.exec(stripped)?.[0]
+  const body = /<w:body(?:\s[^<>]*)?>/.exec(stripped)?.[0]
   if (!body) throw new Error('Not a Word document: no w:body')
   const twips = spacerTwipsFor(stripped, bandPt)
   // A zero-height spacer is not nothing — an empty paragraph still claims a
@@ -371,10 +367,9 @@ function withSpacer(documentXml: string, bandPt: number): string {
  * returns the original bytes.
  */
 export async function reserveFirstPageBand(docx: Buffer, bandPt: number): Promise<Buffer> {
-  const zip = await JSZip.loadAsync(docx)
-  const entry = zip.file('word/document.xml')
-  if (!entry) throw new Error('Not a Word document: word/document.xml is missing')
-  const documentXml = await entry.async('string')
+  const { zip, read } = await openDocx(docx)
+  const documentXml = await read('word/document.xml')
+  if (documentXml === null) throw new Error('Not a Word document: word/document.xml is missing')
   const next = withSpacer(documentXml, bandPt)
   if (next === documentXml) return docx
   zip.file('word/document.xml', next)
@@ -383,9 +378,8 @@ export async function reserveFirstPageBand(docx: Buffer, bandPt: number): Promis
 
 /** Whether a master already reserves a band of exactly this height. */
 export async function hasFirstPageBand(docx: Buffer, bandPt: number): Promise<boolean> {
-  const entry = (await JSZip.loadAsync(docx)).file('word/document.xml')
-  if (!entry) return false
-  const documentXml = await entry.async('string')
+  const documentXml = await (await openDocx(docx)).read('word/document.xml')
+  if (documentXml === null) return false
   return withSpacer(documentXml, bandPt) === documentXml
 }
 
@@ -419,12 +413,12 @@ export function reduceIndentsInXml(xml: string, twips: number): string {
   if (!Number.isFinite(twips) || twips <= 0) return xml
   const pull = (value: string) => String(Math.max(0, Number(value) - twips))
   return xml
-    .replace(/<w:ind\b[^>]*\/>/g, (tag) =>
+    .replace(/<w:ind\b[^<>]*\/>/g, (tag) =>
       tag
         .replace(INDENT_START, (_, name, value) => `w:${name}="${pull(value)}"`)
         .replace(INDENT_END, (_, name, value) => `w:${name}="${pull(value)}"`),
     )
-    .replace(/<w:tblInd\b[^>]*\/>/g, (tag) =>
+    .replace(/<w:tblInd\b[^<>]*\/>/g, (tag) =>
       tag.replace(/\bw:w="(-?\d+)"/, (_, value) => `w:w="${pull(value)}"`),
     )
 }
@@ -479,9 +473,11 @@ function measureTwips(size: DocxPageSize): number {
   return PAGE_TWIPS[size].width - STANDARD_MARGIN_TWIPS * 2
 }
 
-const GRID_COL = /<w:gridCol\b[^>]*\bw:w="(\d+)"[^>]*\/>/g
-/** Only `dxa` — a width in percent or set to auto is already relative. */
-const CELL_WIDTH = /<w:(tblW|tcW)\b[^>]*\bw:w="(\d+)"[^>]*\bw:type="dxa"[^>]*\/>/g
+// Tag patterns use `[^<>]*` and match the whole tag before looking at its
+// attributes, so an unterminated tag cannot make them backtrack.
+const GRID_COL = /<w:gridCol\b[^<>]*\/>/g
+const CELL_WIDTH = /<w:(?:tblW|tcW)\b[^<>]*\/>/g
+const WIDTH_ATTR = /\bw:w="(\d+)"/
 
 /**
  * Shrink any table that is wider than the page to fit it.
@@ -500,9 +496,9 @@ const CELL_WIDTH = /<w:(tblW|tcW)\b[^>]*\bw:w="(\d+)"[^>]*\bw:type="dxa"[^>]*\/>
 export function fitTablesToMeasure(documentXml: string, size: DocxPageSize): string {
   const measure = measureTwips(size)
   return rewriteXmlElements(documentXml, 'w:tbl', (tbl) => {
-    const indent = Number(/<w:tblInd\b[^>]*\bw:w="(\d+)"/.exec(tbl)?.[1] ?? 0)
+    const indent = Number(/<w:tblInd\b[^<>]*\bw:w="(\d+)"/.exec(tbl)?.[1] ?? 0)
     const available = Math.max(1, measure - (Number.isFinite(indent) ? indent : 0))
-    const columns = [...tbl.matchAll(/<w:gridCol\b[^>]*\bw:w="(\d+)"/g)].map((m) => Number(m[1]))
+    const columns = [...tbl.matchAll(/<w:gridCol\b[^<>]*\bw:w="(\d+)"/g)].map((m) => Number(m[1]))
     const total = columns.reduce((sum, width) => sum + width, 0)
     if (total <= available || total === 0) return tbl
 
@@ -514,12 +510,20 @@ export function fitTablesToMeasure(documentXml: string, size: DocxPageSize): str
     scaled[widest] = Math.max(1, (scaled[widest] ?? 1) + drift)
 
     let column = 0
-    return tbl
-      .replace(GRID_COL, (tag, width) =>
-        tag.replace(`w:w="${width}"`, `w:w="${scaled[column++] ?? width}"`),
-      )
-      .replace(CELL_WIDTH, (tag, _name, width) =>
-        tag.replace(`w:w="${width}"`, `w:w="${Math.max(1, Math.round(Number(width) * factor))}"`),
-      )
+    return (
+      tbl
+        .replace(GRID_COL, (tag) =>
+          tag.replace(WIDTH_ATTR, (_, width: string) => `w:w="${scaled[column++] ?? width}"`),
+        )
+        // Only `dxa` — a width in percent or set to auto is already relative.
+        .replace(CELL_WIDTH, (tag) =>
+          tag.includes('w:type="dxa"')
+            ? tag.replace(
+                WIDTH_ATTR,
+                (_, width: string) => `w:w="${Math.max(1, Math.round(Number(width) * factor))}"`,
+              )
+            : tag,
+        )
+    )
   })
 }

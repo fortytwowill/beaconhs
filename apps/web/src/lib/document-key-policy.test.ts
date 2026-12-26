@@ -20,6 +20,14 @@ describe('document key policy', () => {
     expect(parseDocumentKey('///')).toEqual({ ok: false, error: 'Document key is required.' })
   })
 
+  it('normalises a very long hyphen run without stalling the server', () => {
+    const started = performance.now()
+    expect(parseDocumentKey(`--a${'-'.repeat(200_000)}a--`).ok).toBe(false)
+    expect(documentKeyFromTitle('--a--')).toBe('a')
+    // Linear time is a few milliseconds; the backtracking form takes many seconds.
+    expect(performance.now() - started).toBeLessThan(2_000)
+  })
+
   it('bounds automatically derived keys and identifies only the live-key constraint', () => {
     expect(documentKeyFromTitle('x'.repeat(200))).toHaveLength(MAX_DOCUMENT_KEY_LENGTH)
     expect(

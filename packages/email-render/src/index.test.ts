@@ -1,3 +1,4 @@
+import { normalizeEmailDeliveryInput } from './delivery-input'
 import { describe, expect, it } from 'vitest'
 import {
   EMAIL_RENDER_LIMITS,
@@ -393,6 +394,31 @@ describe('normalizeEmailSubject', () => {
       /Email subject exceeded/,
     )
     expect(() => normalizeEmailSubject('😀'.repeat(250))).toThrow(/Email subject exceeded/)
+  })
+})
+
+describe('over-long subjects built from record data', () => {
+  it('cuts a rendered subject to the line ceiling instead of throwing', () => {
+    const inline = renderEmail(
+      { mode: 'inline', subject: 'Overdue {{site}}', bodyTemplate: 'Body' },
+      { site: 'é'.repeat(2_000) },
+    )
+    expect(inline.subject).toBe(`Overdue ${'é'.repeat(495)}`)
+    const template = renderEmail(
+      { mode: 'template', subjectTemplate: '{{site}}', compiledHtml: '<p>Body</p>' },
+      { site: 'x'.repeat(2_000) },
+    )
+    expect(template.subject).toBe('x'.repeat(998))
+  })
+
+  it('cuts a queued subject on a character boundary', () => {
+    const { subject } = normalizeEmailDeliveryInput({
+      to: 'a@example.test',
+      subject: '😀'.repeat(250),
+      html: '',
+      text: 'Body',
+    })
+    expect(subject).toBe('😀'.repeat(249))
   })
 })
 

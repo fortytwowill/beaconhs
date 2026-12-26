@@ -700,7 +700,8 @@ function isHtmlNameCode(code: number): boolean {
 /** Read one HTML tag without treating a `>` inside a quoted attribute as its end. */
 const TABLE_STRUCTURE_TAGS = new Set(['table', 'thead', 'tbody', 'tfoot', 'tr', 'colgroup'])
 const TABLE_CELL_TAGS = new Set(['td', 'th', 'caption'])
-const BLOCK_HELPER = /\{\{\s*(?:[#^/]|else\b)[^}]*\}\}/g
+// `{` is excluded so an unclosed helper stops at the next one instead of rescanning the text.
+const BLOCK_HELPER = /\{\{\s*(?:[#^/]|else\b)[^{}]*\}\}/g
 
 /**
  * Template block helpers (`{{#if}}`, `{{else}}`, `{{/each}}`, …) written between
@@ -711,6 +712,7 @@ const BLOCK_HELPER = /\{\{\s*(?:[#^/]|else\b)[^}]*\}\}/g
  * repeating rows `<tr data-each="…">` instead.
  */
 export function findTableStructureBlockHelpers(html: string): string[] {
+  assertLength(html, EMAIL_RENDER_LIMITS.templateChars, 'Email template')
   const found: string[] = []
   // Innermost open table element: does text here belong to a cell?
   const stack: boolean[] = []

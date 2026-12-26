@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { sanitizeDocxInput, sofficeEnv, writeSofficeProfile } from './soffice-isolation'
 
 export const exec = promisify(execFile)
 
@@ -29,7 +30,7 @@ export async function resolveSoffice(): Promise<string> {
       }
     } else {
       try {
-        await exec(candidate, ['--version'], { timeout: 15_000 })
+        await exec(candidate, ['--version'], { timeout: 15_000, env: sofficeEnv(tmpdir()) })
         return candidate
       } catch {
         continue
@@ -56,18 +57,42 @@ export async function sofficeConvert(
   input: Buffer,
   inputName: string,
   convertTo: string,
+  options: {
+    /** Called when the conversion input lost external links the DOCX declared. */
+    onDroppedLinks?: (targets: string[]) => void
+  } = {},
 ): Promise<Buffer> {
+  // Force the Word importer for DOCX so LibreOffice cannot sniff another format.
+  const isDocx = inputName.toLowerCase().endsWith('.docx')
+  let source = input
+  if (isDocx) {
+    const { docx, dropped } = await sanitizeDocxInput(input)
+    source = docx
+    if (dropped.length > 0) options.onDroppedLinks?.(dropped)
+  }
+  const inputFilter = isDocx ? ['--infilter=MS Word 2007 XML'] : []
   const soffice = await resolveSoffice()
   let lastError: unknown
   for (let attempt = 1; attempt <= SOFFICE_ATTEMPTS; attempt++) {
     const workDir = await mkdtemp(join(tmpdir(), 'bhs-office-'))
     try {
       const srcPath = join(workDir, inputName)
-      await writeFile(srcPath, input)
-      await exec(soffice, ['--headless', '--convert-to', convertTo, '--outdir', workDir, srcPath], {
-        timeout: 180_000,
-        env: { ...process.env, HOME: workDir },
-      })
+      await writeFile(srcPath, source)
+      const profileSwitch = await writeSofficeProfile(workDir)
+      await exec(
+        soffice,
+        [
+          profileSwitch,
+          '--headless',
+          ...inputFilter,
+          '--convert-to',
+          convertTo,
+          '--outdir',
+          workDir,
+          srcPath,
+        ],
+        { timeout: 180_000, env: sofficeEnv(workDir) },
+      )
       const outExt = convertTo.split(':')[0]!
       const outPath = srcPath.replace(/\.[^.]+$/, `.${outExt}`)
       try {

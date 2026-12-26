@@ -442,11 +442,13 @@ function normalizeElement(input: DesignElement, index: number): DesignElement {
   }
 }
 
+/** A CSS font-family list: nothing that can end the declaration or the attribute. */
+export const FONT_FAMILY = /^[A-Za-z0-9 '"(),._-]+$/
+
 function normalizeText(input: Partial<TextStyle>): TextStyle {
+  const family = input.fontFamily?.slice(0, DESIGN_DOCUMENT_LIMITS.fontFamilyLength)
   return {
-    fontFamily:
-      input.fontFamily?.slice(0, DESIGN_DOCUMENT_LIMITS.fontFamilyLength) ||
-      "'Archivo', Arial, sans-serif",
+    fontFamily: family && FONT_FAMILY.test(family) ? family : "'Archivo', Arial, sans-serif",
     fontSize: clampNumber(input.fontSize, 3, 120, 14),
     fontWeight: ['400', '500', '600', '700', '800'].includes(input.fontWeight ?? '')
       ? input.fontWeight

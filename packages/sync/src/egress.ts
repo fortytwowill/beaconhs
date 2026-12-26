@@ -464,11 +464,15 @@ function requestOnce(
   return new Promise<RawResponse>((resolve, reject) => {
     let settled = false
     let streaming = false
+    let responded = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const armTimeout = () => {
       clearTimeout(timer)
       timer = setTimeout(() => {
-        request.destroy(new Error(`Outbound request timed out after ${timeoutMs} ms.`))
+        const error = new Error(`Outbound request timed out after ${timeoutMs} ms.`)
+        request.destroy(error)
+        // destroy() is silent on an already closed request, so settle here too.
+        finishError(error)
       }, timeoutMs)
       timer.unref?.()
     }
@@ -531,6 +535,7 @@ function requestOnce(
         checkServerIdentity: (_hostname, cert) => checkServerIdentity(resolved.hostname, cert),
       },
       (response) => {
+        responded = true
         const contentEncoding = String(response.headers['content-encoding'] ?? '')
           .trim()
           .toLowerCase()
@@ -623,6 +628,11 @@ function requestOnce(
     }
     signal?.addEventListener('abort', onAbort, { once: true })
     request.on('error', (error) => finishError(error))
+    // An unsolicited `101 Switching Protocols` closes the request with neither a
+    // response nor an error.
+    request.on('close', () => {
+      if (!responded) finishError(new Error('Outbound server closed without a response.'))
+    })
     if (body) request.write(body)
     request.end()
   })

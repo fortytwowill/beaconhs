@@ -47,6 +47,7 @@ import { SearchInput } from '@/components/search-input'
 import { SortableTh } from '@/components/sortable-th'
 import { TableToolbar } from '@/components/table-toolbar'
 import { parseListParams, pickString } from '@/lib/list-params'
+import { slugifyKey } from '@/lib/slug-key'
 import { DocumentsSubNav } from '../_components/documents-sub-nav'
 
 export async function generateMetadata() {
@@ -58,16 +59,6 @@ export const dynamic = 'force-dynamic'
 const BASE = '/documents/types'
 const SORTS = ['name', 'key'] as const
 
-function slugify(s: string): string {
-  return s
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_\-\s]/g, '')
-    .replace(/\s+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80)
-}
-
 async function createType(formData: FormData): Promise<void> {
   'use server'
   const ctx = await requireRequestContext()
@@ -77,7 +68,7 @@ async function createType(formData: FormData): Promise<void> {
   const description = String(formData.get('description') ?? '').trim() || null
   const color = String(formData.get('color') ?? '').trim() || null
   if (!name) return
-  const key = keyInput ? slugify(keyInput) : slugify(name)
+  const key = slugifyKey(keyInput || name, '-').slice(0, 80)
   if (!key) return
 
   const [row] = await ctx.db(async (tx) => {

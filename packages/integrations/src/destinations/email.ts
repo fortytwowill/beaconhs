@@ -43,8 +43,9 @@ export function createIntegrationEmailBodyRenderer(bodyTemplate: string): (item:
 
 function renderedSubject(template: string, item: Item): string {
   return (
-    normalizeEmailSubject(renderTemplate(template, item, { allowRawValues: false })) ||
-    `Notification from ${PRODUCT_NAME}`
+    normalizeEmailSubject(renderTemplate(template, item, { allowRawValues: false }), {
+      truncate: true,
+    }) || `Notification from ${PRODUCT_NAME}`
   )
 }
 

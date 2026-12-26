@@ -162,6 +162,10 @@ function lit(dbKind: DbKind, v: Scalar): string {
   if (v === null || v === undefined) return 'NULL'
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL'
   if (typeof v === 'boolean') return dbKind === 'postgres' ? (v ? 'TRUE' : 'FALSE') : v ? '1' : '0'
+  // MySQL also reads backslash as an escape unless NO_BACKSLASH_ESCAPES is set, so no quoted
+  // form is safe in both modes. A hex literal has nothing to escape in either.
+  if (dbKind === 'mysql' || dbKind === 'mariadb')
+    return `_utf8mb4 X'${Buffer.from(v, 'utf8').toString('hex')}'`
   const s = v.replace(/'/g, "''")
   return dbKind === 'mssql' ? `N'${s}'` : `'${s}'`
 }

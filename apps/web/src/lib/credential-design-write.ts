@@ -2,6 +2,7 @@ import {
   DESIGN_DOCUMENT_LIMITS,
   type CredentialDataField,
   type DesignElement,
+  FONT_FAMILY,
 } from '@beaconhs/design-studio'
 import type { CredentialOutput } from './credential-designs'
 
@@ -56,7 +57,6 @@ const ELEMENT_KINDS: readonly DesignElement['kind'][] = [
 const STABLE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
 const UNSAFE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
-const FONT_FAMILY = /^[A-Za-z0-9 '"(),._-]+$/
 
 const OUTPUT_KEYS = [
   'id',

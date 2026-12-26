@@ -81,6 +81,45 @@ const DEFAULT_PORT: Record<DbKind, number> = {
 
 const CONNECT_TIMEOUT_MS = 15_000
 const QUERY_TIMEOUT_MS = 120_000
+// Totals for one connection, so one sync run, across all of its queries. A very large
+// organisation's people, location and equipment tables stay well below both.
+export const DB_MAX_ROWS = 200_000
+export const DB_MAX_BYTES = 128 * 1024 * 1024
+// One column value, or one MySQL row packet. PostgreSQL has no such driver setting.
+const DB_MAX_VALUE_BYTES = 16 * 1024 * 1024
+
+// Approximate in-memory size; strings count their length.
+function rowBytes(row: unknown): number {
+  if (typeof row === 'string' || Buffer.isBuffer(row)) {
+    if (row.length >= DB_MAX_VALUE_BYTES) {
+      throw new Error('The database returned a single value of 16 MB or more. Narrow the query.')
+    }
+    return row.length
+  }
+  if (row === null || typeof row !== 'object' || row instanceof Date) return 8
+  let total = 0
+  for (const key in row) total += key.length + rowBytes((row as Record<string, unknown>)[key])
+  return total
+}
+
+// Throws once the rows read on one connection pass either limit. A row is already in memory
+// when it is counted.
+function createRowBudget(): (row: unknown) => void {
+  let rows = 0
+  let bytes = 0
+  return (row) => {
+    rows += 1
+    bytes += rowBytes(row)
+    if (rows > DB_MAX_ROWS) {
+      throw new Error(`The database returned more than ${DB_MAX_ROWS} rows. Narrow the query.`)
+    }
+    if (bytes > DB_MAX_BYTES) {
+      throw new Error(
+        `The database returned more than ${DB_MAX_BYTES / 1024 / 1024} MB. Narrow the query.`,
+      )
+    }
+  }
+}
 
 function connectPinnedTcp(
   resolved: ResolvedPublicHost,
@@ -170,7 +209,9 @@ export async function connectDb(cfg: DbConnectConfig): Promise<DbConn> {
 // --- PostgreSQL (postgres-js) ---------------------------------------------
 
 interface PgClient {
-  unsafe(query: string): Promise<Record<string, unknown>[]>
+  unsafe(query: string): {
+    forEach(fn: (row: Record<string, unknown>) => void): Promise<unknown>
+  }
   end(opts?: { timeout?: number }): Promise<void>
 }
 
@@ -197,12 +238,33 @@ async function connectPostgres(
     prepare: false,
   }) as unknown as PgClient
 
+  const take = createRowBudget()
+  // Rows are taken one at a time so an oversized result is dropped, not buffered.
+  const run = async (q: string): Promise<Record<string, unknown>[]> => {
+    const rows: Record<string, unknown>[] = []
+    let exceeded: unknown
+    try {
+      await client.unsafe(q).forEach((row) => {
+        if (exceeded) return
+        try {
+          take(row)
+          rows.push(row)
+        } catch (error) {
+          exceeded = error
+          void client.end({ timeout: 0 })
+        }
+      })
+    } catch (error) {
+      throw exceeded ?? error
+    }
+    if (exceeded) throw exceeded
+    return rows
+  }
+
   return {
-    async query(q) {
-      return client.unsafe(q)
-    },
+    query: run,
     async listTables() {
-      const rows = await client.unsafe(
+      const rows = await run(
         `select table_schema as schema, table_name as name from information_schema.tables
          where table_type in ('BASE TABLE','VIEW')
            and table_schema not in ('pg_catalog','information_schema')
@@ -212,7 +274,7 @@ async function connectPostgres(
     },
     async listColumns(table) {
       const where = table.schema ? `and table_schema = '${esc(table.schema)}'` : ''
-      const rows = await client.unsafe(
+      const rows = await run(
         `select column_name as name, data_type as type, is_nullable as nullable
          from information_schema.columns
          where table_name = '${esc(table.name)}' ${where}
@@ -232,8 +294,20 @@ async function connectPostgres(
 
 // --- MySQL / MariaDB (mysql2) ----------------------------------------------
 
+interface MyQuery {
+  on(event: 'result', fn: (row: Record<string, unknown>) => void): MyQuery
+  on(event: 'error', fn: (error: Error) => void): MyQuery
+  on(event: 'end', fn: () => void): MyQuery
+}
 interface MyConn {
-  query(sql: string | { sql: string; timeout: number }): Promise<[unknown, unknown]>
+  // The callback-API connection under the promise wrapper; only it emits row by row.
+  connection: {
+    query(options: { sql: string; timeout: number }): MyQuery
+    on(event: 'error', fn: (error: Error) => void): void
+    off(event: 'error', fn: (error: Error) => void): void
+    destroy(): void
+    stream: { destroyed: boolean; destroy(): void }
+  }
   end(): Promise<void>
 }
 
@@ -256,12 +330,51 @@ async function connectMysql(cfg: DbConnectConfig, resolved: ResolvedPublicHost):
     },
     connectTimeout: CONNECT_TIMEOUT_MS,
     dateStrings: true,
+    maxAllowedPacket: DB_MAX_VALUE_BYTES,
   })) as unknown as MyConn
+  // A connection error with no query waiting must not crash the shared process.
+  conn.connection.on('error', () => {})
 
-  const run = async (q: string): Promise<Record<string, unknown>[]> => {
-    const [rows] = await conn.query({ sql: q, timeout: QUERY_TIMEOUT_MS })
-    return (rows as Record<string, unknown>[]) ?? []
+  // destroy() only closes the sending half; the socket must go too, or the server's rows
+  // keep arriving.
+  const discard = () => {
+    conn.connection.destroy()
+    conn.connection.stream.destroy()
   }
+
+  const take = createRowBudget()
+  const run = (q: string) =>
+    new Promise<Record<string, unknown>[]>((resolve, reject) => {
+      const rows: Record<string, unknown>[] = []
+      let failed = false
+      // Connection loss and oversized packets are reported on the connection, not the query.
+      const fail = (error: unknown) => {
+        failed = true
+        conn.connection.off('error', fail)
+        // A timed-out query is still running: nothing else stops its rows arriving, and
+        // close() would wait behind it.
+        if ((error as { code?: string }).code === 'PROTOCOL_SEQUENCE_TIMEOUT') discard()
+        reject(error)
+      }
+      conn.connection.on('error', fail)
+      conn.connection
+        .query({ sql: q, timeout: QUERY_TIMEOUT_MS })
+        .on('result', (row) => {
+          if (failed) return
+          try {
+            take(row)
+            rows.push(row)
+          } catch (error) {
+            fail(error)
+            discard()
+          }
+        })
+        .on('error', fail)
+        .on('end', () => {
+          conn.connection.off('error', fail)
+          resolve(rows)
+        })
+    })
 
   return {
     query: run,
@@ -286,7 +399,7 @@ async function connectMysql(cfg: DbConnectConfig, resolved: ResolvedPublicHost):
       }))
     },
     async close() {
-      await conn.end()
+      if (!conn.connection.stream.destroyed) await conn.end()
     },
   }
 }
@@ -294,7 +407,13 @@ async function connectMysql(cfg: DbConnectConfig, resolved: ResolvedPublicHost):
 // --- SQL Server (mssql / tedious) ------------------------------------------
 
 interface MssqlRequest {
-  query(sql: string): Promise<{ recordset: unknown[] }>
+  stream: boolean
+  on(event: 'recordset', fn: (columns: Record<string, unknown>) => void): void
+  on(event: 'row', fn: (row: Record<string, unknown>) => void): void
+  on(event: 'error', fn: (error: Error) => void): void
+  on(event: 'done', fn: () => void): void
+  query(sql: string): unknown
+  cancel(): void
 }
 interface MssqlPool {
   request(): MssqlRequest
@@ -320,6 +439,9 @@ async function connectMssql(cfg: DbConnectConfig, resolved: ResolvedPublicHost):
     password: cfg.password,
     options: {
       encrypt: true,
+      // In bytes, so a value the server truncates is still at least DB_MAX_VALUE_BYTES
+      // characters (two bytes each at most) and is refused rather than imported short.
+      textsize: 2 * DB_MAX_VALUE_BYTES,
       trustServerCertificate: false,
       serverName: cfg.tlsServerName ?? resolved.hostname,
       ...(cfg.tlsCa ? { cryptoCredentialsDetails: { ca: cfg.tlsCa } } : {}),
@@ -332,10 +454,40 @@ async function connectMssql(cfg: DbConnectConfig, resolved: ResolvedPublicHost):
     requestTimeout: QUERY_TIMEOUT_MS,
   }).connect()
 
-  const run = async (q: string): Promise<Record<string, unknown>[]> => {
-    const r = await pool.request().query(q)
-    return (r.recordset as Record<string, unknown>[]) ?? []
-  }
+  const take = createRowBudget()
+  const run = (q: string) =>
+    new Promise<Record<string, unknown>[]>((resolve, reject) => {
+      const rows: Record<string, unknown>[] = []
+      let failed = false
+      const fail = (error: unknown) => {
+        failed = true
+        reject(error)
+      }
+      const request = pool.request()
+      request.stream = true
+      // For FOR JSON and FOR XML results the driver buffers every row itself and emits
+      // only the joined result, so the limits could not apply.
+      request.on('recordset', (columns) => {
+        if (failed || !Object.keys(columns).some((name) => /^(JSON|XML)_F52E2B61-/.test(name))) {
+          return
+        }
+        fail(new Error('FOR JSON and FOR XML queries are not supported. Return plain rows.'))
+        request.cancel()
+      })
+      request.on('row', (row) => {
+        if (failed) return
+        try {
+          take(row)
+          rows.push(row)
+        } catch (error) {
+          fail(error)
+          request.cancel()
+        }
+      })
+      request.on('error', fail)
+      request.on('done', () => resolve(rows))
+      request.query(q)
+    })
 
   return {
     query: run,

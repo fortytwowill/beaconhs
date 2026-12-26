@@ -1,4 +1,3 @@
-import Link from 'next/link'
 import { notFound, redirect } from 'next/navigation'
 import { asc, eq } from 'drizzle-orm'
 import { Bot, Download, Loader2 } from 'lucide-react'
@@ -19,6 +18,7 @@ import { isUuid } from '@/lib/list-params'
 import { canReadBriefs } from '@/lib/briefs/access'
 import { loadBriefRun } from '@/lib/briefs/data'
 import { BRIEF_RUN_STATUS_LABEL, BRIEF_RUN_TRIGGER_LABEL } from '@/lib/briefs/labels'
+import { AskAssistantLink } from './_ask-link'
 
 export const dynamic = 'force-dynamic'
 
@@ -66,9 +66,7 @@ export default async function BriefRunPage({
   const meta = run.aiMeta
   const numberFormat = new Intl.NumberFormat(intlTag)
   const base = `/reports/briefs/${id}/runs/${runId}`
-  const askHref = `/assistant?q=${encodeURIComponent(
-    `Read brief run ${run.id} ("${run.briefName}", ${run.windowLabel}) and help me act on it.`,
-  )}`
+  const askPrompt = `Read brief run ${run.id} ("${run.briefName}", ${run.windowLabel}) and help me act on it.`
   const inProgress = run.status === 'queued' || run.status === 'running'
 
   return (
@@ -81,11 +79,11 @@ export default async function BriefRunPage({
           actions={
             <div className="flex flex-wrap gap-2">
               {run.status === 'succeeded' && can(ctx, 'assistant.use') ? (
-                <Link href={askHref as never}>
+                <AskAssistantLink prompt={askPrompt}>
                   <Button variant="outline">
                     <Bot size={14} /> <GeneratedText id="m_0163d9a28c0d78" />
                   </Button>
-                </Link>
+                </AskAssistantLink>
               ) : null}
               {run.status === 'succeeded' ? (
                 <DownloadLink href={`${base}/pdf`} target="_blank" rel="noopener noreferrer">

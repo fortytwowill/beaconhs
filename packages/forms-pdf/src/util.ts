@@ -450,6 +450,8 @@ export async function newPdfPage(browser: Browser): Promise<Page> {
   resourceStates.set(page, state)
   const storageOrigin = configuredStorageOrigin()
   const appOrigin = configuredAppOrigin()
+  // Documents are static HTML built from tenant content; none of them runs script.
+  await page.setJavaScriptEnabled(false)
   await page.setRequestInterception(true)
   page.on('request', (request) => {
     void handlePdfResourceRequest(request, state, storageOrigin, appOrigin).catch(

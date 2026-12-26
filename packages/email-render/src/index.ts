@@ -1131,7 +1131,9 @@ export function renderEmail(spec: RenderableEmail, values: Record<string, unknow
   const locale = spec.locale ?? 'en'
   const notificationSubject = translateSystemCopy(locale, 'Notification')
   if (spec.mode === 'inline') {
-    const subject = normalizeEmailSubject(interpolate(spec.subject, values)) || notificationSubject
+    const subject =
+      normalizeEmailSubject(interpolate(spec.subject, values), { truncate: true }) ||
+      notificationSubject
     const body = dropEmptyLabelLines(interpolate(spec.bodyTemplate, values))
     const text = spec.cta ? `${body}\n\n${spec.cta.label}: ${spec.cta.url}` : body
     assertLength(text, EMAIL_RENDER_LIMITS.plainTextChars, 'Plain-text email body')
@@ -1141,9 +1143,9 @@ export function renderEmail(spec: RenderableEmail, values: Record<string, unknow
   // template | design — render {{tokens}} + {{#each}} blocks (escaped values)
   // into trusted, pre-sanitized HTML.
   const subject =
-    normalizeEmailSubject(
-      renderTemplate(spec.subjectTemplate, values, { allowRawValues: false }),
-    ) || notificationSubject
+    normalizeEmailSubject(renderTemplate(spec.subjectTemplate, values, { allowRawValues: false }), {
+      truncate: true,
+    }) || notificationSubject
   const html = renderTemplate(spec.compiledHtml, values, { escapeHtml: true })
   const text = htmlToPlainText(html)
   return { subject, html, text }

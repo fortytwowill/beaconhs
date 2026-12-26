@@ -193,7 +193,7 @@ export function normalizeEmailDeliveryInput(
     throw new Error('Provider delivery requires exactly one recipient per message.')
   }
 
-  const subject = normalizeEmailSubject(input.subject)
+  const subject = normalizeEmailSubject(input.subject, { truncate: true })
   if (!subject) throw new Error('Email subject is required.')
   if (byteLength(input.html) > EMAIL_DELIVERY_LIMITS.htmlBytes) {
     throw new Error(`Email HTML exceeds the ${EMAIL_DELIVERY_LIMITS.htmlBytes}-byte limit.`)

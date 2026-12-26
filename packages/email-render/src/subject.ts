@@ -3,20 +3,31 @@ export const EMAIL_SUBJECT_LIMITS = {
   subjectBytes: 998,
 } as const
 
-/** Collapse transport-significant whitespace and enforce the RFC line ceiling. */
-export function normalizeEmailSubject(value: string): string {
+/**
+ * Collapse transport-significant whitespace and enforce the RFC line ceiling.
+ * `truncate` is for subjects built at send time from record data: cutting one is
+ * better than losing the message. Authoring input is rejected instead.
+ */
+export function normalizeEmailSubject(value: string, { truncate = false } = {}): string {
   const output: string[] = []
   let pendingSpace = false
   let bytes = 0
   let chars = 0
+  let full = false
 
   const append = (char: string, code: number) => {
     const byteLength = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4
-    if (bytes > EMAIL_SUBJECT_LIMITS.subjectBytes - byteLength) {
-      throw new Error(`Email subject exceeded ${EMAIL_SUBJECT_LIMITS.subjectBytes} bytes.`)
-    }
-    if (chars >= EMAIL_SUBJECT_LIMITS.subjectChars) {
-      throw new Error(`Email subject exceeded ${EMAIL_SUBJECT_LIMITS.subjectChars} characters.`)
+    const overBytes = bytes > EMAIL_SUBJECT_LIMITS.subjectBytes - byteLength
+    if (overBytes || chars >= EMAIL_SUBJECT_LIMITS.subjectChars) {
+      if (truncate) {
+        full = true
+        return
+      }
+      throw new Error(
+        overBytes
+          ? `Email subject exceeded ${EMAIL_SUBJECT_LIMITS.subjectBytes} bytes.`
+          : `Email subject exceeded ${EMAIL_SUBJECT_LIMITS.subjectChars} characters.`,
+      )
     }
     output.push(char)
     bytes += byteLength
@@ -43,6 +54,8 @@ export function normalizeEmailSubject(value: string): string {
     if (pendingSpace) append(' ', 32)
     pendingSpace = false
     append(char, code)
+    if (full) break
   }
-  return output.join('')
+  // A cut can leave the collapsed space that preceded the dropped character.
+  return output.join('').trimEnd()
 }

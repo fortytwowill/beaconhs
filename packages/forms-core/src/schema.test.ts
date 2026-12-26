@@ -5,6 +5,7 @@ import {
   lintFormSchema,
   sketchConfigSchema,
   sketchDraftSchema,
+  validationPatternError,
   type FormSchemaV1,
 } from './schema'
 
@@ -1126,5 +1127,19 @@ describe('creator signature defaults', () => {
     expect(
       lintFormSchema(schema).some((i) => i.includes('only available on signature fields')),
     ).toBe(true)
+  })
+})
+
+describe('validation pattern group openers', () => {
+  it('rejects an optional escaped parenthesis posing as a non-capturing group', () => {
+    for (const pattern of ['^\\(?:{0}X$', `^${'\\(?:{0}'.repeat(30)}X$`, '^\\(?$']) {
+      expect(validationPatternError(pattern)).toBe('must not contain variable repetition')
+    }
+  })
+
+  it('still accepts real non-capturing groups and literal question marks', () => {
+    for (const pattern of ['^(?:AB)-[0-9]{4}$', '^(?:(?:A))[(?:]\\?$']) {
+      expect(validationPatternError(pattern)).toBeNull()
+    }
   })
 })

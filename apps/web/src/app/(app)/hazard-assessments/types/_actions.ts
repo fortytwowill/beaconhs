@@ -18,6 +18,7 @@ import { assertCanManageModule } from '@/lib/module-admin/guard'
 import { recordAudit } from '@/lib/audit'
 import { isUuid } from '@/lib/list-params'
 import { buildHazidAppConfig } from '@/lib/hazid-app-condition'
+import { slugifyKey } from '@/lib/slug-key'
 
 async function manageCtx() {
   const ctx = await requireRequestContext()
@@ -28,16 +29,6 @@ function revalidateType(id: string) {
   revalidatePath(`/hazard-assessments/types/${id}`)
   revalidatePath('/hazard-assessments/types')
 }
-function slugKey(label: string) {
-  return label
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_\-\s]/g, '')
-    .replace(/\s+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 60)
-}
-
 // --- type settings ---------------------------------------------------------
 
 export async function updateAssessmentType(input: {
@@ -378,7 +369,7 @@ export async function addTypeApp(input: {
       if (!question) throw new Error('Conditional question is not part of this assessment type')
     }
     const label = input.label?.trim() || template.name
-    const key = slugKey(input.key?.trim() || label)
+    const key = slugifyKey(input.key?.trim() || label, '_').slice(0, 60)
     if (!key) throw new Error('App key is required')
     const [maxRow] = await tx
       .select({

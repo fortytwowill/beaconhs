@@ -841,12 +841,13 @@ export function validationPatternError(pattern: string): string | null {
       continue
     }
     if (inCharacterClass) continue
-    if (char === '|') return 'must not contain alternation'
-    if (char === '*' || char === '+') return 'must not contain variable repetition'
-    if (char === '?') {
-      if (pattern[index - 1] === '(' && pattern[index + 1] === ':') continue
-      return 'must not contain variable repetition'
+    // Only a real group opener may carry `?:`; an escaped `\(?` is a quantifier.
+    if (pattern.startsWith('(?:', index)) {
+      index += 2
+      continue
     }
+    if (char === '|') return 'must not contain alternation'
+    if (char === '*' || char === '+' || char === '?') return 'must not contain variable repetition'
     if (char === '{') {
       if (pattern[index - 1] === ')') return 'must not quantify groups'
       const close = pattern.indexOf('}', index + 1)

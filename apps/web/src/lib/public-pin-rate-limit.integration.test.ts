@@ -83,6 +83,20 @@ describe('kiosk PIN attempts', () => {
     expect((await attempt()).ok).toBe(true)
   })
 
+  it('counts a tenant id the same in any letter case', async () => {
+    tenant = `abcdef${tenant.slice(6)}`
+    const upper = () => guardPublicPinRateLimit('people-kiosk', tenant.toUpperCase())
+    from(address())
+    await failures(8)
+    expect((await upper()).ok).toBe(false)
+    for (let index = 0; index < 22; index++) {
+      from(address())
+      await failures(1)
+    }
+    from(address())
+    expect((await upper()).ok).toBe(false)
+  })
+
   it('does not count accepted PINs', async () => {
     from(address())
     for (let index = 0; index < 40; index++) {

@@ -39,11 +39,13 @@ export async function guardPublicPinRateLimit(
   scope: 'people-kiosk' | 'equipment-kiosk',
   tenantId: string,
 ): Promise<{ ok: true; handle: PublicPinRateLimitHandle } | { ok: false; error: string }> {
+  // A uuid matches in Postgres in either letter case; Redis keys do not.
+  const tenantKey = tenantId.toLowerCase()
   try {
     const address = createHash('sha256')
       .update(clientAddress(await headers()))
       .digest('hex')
-    const client = `public-pin:${scope}:client:${tenantId}:${address}`
+    const client = `public-pin:${scope}:client:${tenantKey}:${address}`
     const known = await isKeyRemembered(client)
     const own = await beginAttempt(client, {
       ...BACKOFF,
@@ -52,7 +54,7 @@ export async function guardPublicPinRateLimit(
     if (!own.allowed) return { ok: false, error: waitMessage(own.retryAfterMs) }
     if (known) return { ok: true, handle: { client, tenant: null } }
 
-    const tenant = `public-pin:${scope}:tenant:${tenantId}`
+    const tenant = `public-pin:${scope}:tenant:${tenantKey}`
     const shared = await beginAttempt(tenant, { ...BACKOFF, freeAttempts: TENANT_ATTEMPTS })
     if (shared.allowed) return { ok: true, handle: { client, tenant } }
     await withdrawAttempt(client)

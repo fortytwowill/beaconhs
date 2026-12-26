@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { betterAuth } from 'better-auth'
+import { createAuthMiddleware } from 'better-auth/api'
 import { magicLink } from 'better-auth/plugins'
 import { nextCookies } from 'better-auth/next-js'
 import { and, asc, eq } from 'drizzle-orm'
@@ -268,6 +269,13 @@ function createAuth() {
       nextCookies(),
     ],
     hooks: {
+      // The cookie cache may answer a session read only. Other endpoints look the
+      // session up, so a revoked one cannot act or have its cached copy re-signed.
+      before: createAuthMiddleware(async (ctx) => {
+        // `/account-info` already looks it up and rejects unknown query keys.
+        if (ctx.path === '/get-session' || ctx.path === '/account-info') return
+        return { context: { query: { ...ctx.query, disableCookieCache: true } } }
+      }),
       after: async (rawCtx) => {
         const ctx = rawCtx as unknown as {
           path?: string

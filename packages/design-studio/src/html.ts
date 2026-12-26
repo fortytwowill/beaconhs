@@ -142,7 +142,7 @@ function baseStyle(element: DesignElement): string {
   // Trailing semicolon matters: callers concatenate more declarations directly
   // after this string — without it the next property merges into `transform`
   // and both are silently dropped (square seals, lost rotations/radii).
-  return (
+  return esc(
     [
       `left:${element.x}in`,
       `top:${element.y}in`,
@@ -150,31 +150,34 @@ function baseStyle(element: DesignElement): string {
       `height:${element.height}in`,
       `opacity:${element.opacity ?? 1}`,
       `transform:${rotate}`,
-    ].join(';') + ';'
+    ].join(';') + ';',
   )
 }
 
+// Both style builders land inside style="...", so they return escaped text.
 function textStyle(element: TextElement | DataFieldElement): string {
-  return [
-    `font-family:${element.fontFamily ?? "'Archivo', Arial, sans-serif"}`,
-    `font-size:${element.fontSize ?? 12}pt`,
-    `font-weight:${element.fontWeight ?? '600'}`,
-    `font-style:${element.fontStyle ?? 'normal'}`,
-    `color:${element.color ?? '#0f172a'}`,
-    `text-align:${element.align ?? 'left'}`,
-    `letter-spacing:${element.letterSpacing ?? 0}in`,
-    `line-height:${element.lineHeight ?? 1.15}`,
-    // Legacy templates rely on word-break for narrow columns (asset tags,
-    // tokens) — without this, unbroken strings clip at the box edge.
-    'overflow-wrap:anywhere',
-    'display:flex',
-    element.align === 'center'
-      ? 'justify-content:center'
-      : element.align === 'right'
-        ? 'justify-content:flex-end'
-        : 'justify-content:flex-start',
-    'align-items:center',
-  ].join(';')
+  return esc(
+    [
+      `font-family:${element.fontFamily ?? "'Archivo', Arial, sans-serif"}`,
+      `font-size:${element.fontSize ?? 12}pt`,
+      `font-weight:${element.fontWeight ?? '600'}`,
+      `font-style:${element.fontStyle ?? 'normal'}`,
+      `color:${element.color ?? '#0f172a'}`,
+      `text-align:${element.align ?? 'left'}`,
+      `letter-spacing:${element.letterSpacing ?? 0}in`,
+      `line-height:${element.lineHeight ?? 1.15}`,
+      // Legacy templates rely on word-break for narrow columns (asset tags,
+      // tokens) — without this, unbroken strings clip at the box edge.
+      'overflow-wrap:anywhere',
+      'display:flex',
+      element.align === 'center'
+        ? 'justify-content:center'
+        : element.align === 'right'
+          ? 'justify-content:flex-end'
+          : 'justify-content:flex-start',
+      'align-items:center',
+    ].join(';'),
+  )
 }
 
 function renderImage(element: ImageElement, data: DesignDocumentData, style: string): string {

@@ -30,6 +30,107 @@ const MAX_ATTACHMENTS = 50
 const MAX_SHORT_TEXT_LENGTH = 10_000
 const MAX_LONG_TEXT_LENGTH = 100_000
 const MAX_RICH_TEXT_HTML_LENGTH = 500_000
+// Parsing cost grows much faster than length for unclosed markup, so tags are
+// bounded before any parse. Editor output is far below both limits.
+const MAX_RICH_TEXT_TAGS = 5_000
+// An unclosed formatting element is re-created, attributes and all, in every
+// later block. Closed ones (any number of links) do not count.
+const MAX_OPEN_FORMATTING_ATTRIBUTES = 20
+const FORMATTING_TAGS = new Set('a b big code em font i nobr s small strike strong tt u'.split(' '))
+// Parse time also grows with nesting; editor lists stay well under this.
+const MAX_RICH_TEXT_DEPTH = 100
+// Shared by every rich-text answer in one response, so rows cannot multiply it.
+const MAX_RESPONSE_RICH_TEXT_TAGS = 10_000
+// The parser compares each attribute with every earlier one on its element
+// (repeated <body> tags merge into one), so attributes are capped as well.
+const MAX_TAG_ATTRIBUTES = 50
+const MAX_RICH_TEXT_ATTRIBUTES = 5_000
+const MAX_RESPONSE_RICH_TEXT_ATTRIBUTES = 10_000
+const HTML_TAG = /<\/?[a-z]/gi
+const MARKUP_START = /<(?:!--|[!?]|\/(?![a-z])|(\/?)([a-z][^\t\n\f\r />]*))/gi
+const TAG_PART =
+  /[\t\n\f\r /]*(?:(>)|[^\t\n\f\r />][^\t\n\f\r />=]*(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r >"'][^\t\n\f\r >]*))?)/y
+const COMMENT_END = /--!?>/g
+const VOID_TAGS = new Set(
+  'area base br col embed hr img input keygen link meta param source track wbr'.split(' '),
+)
+// The editor cannot produce these, and they change how the markup scan below
+// must read what follows: foreign content nests differently, and raw text
+// hides tags and comment openers.
+const UNSUPPORTED_TAG =
+  /<(?:svg|math|textarea|title|style|script|xmp|iframe|noembed|noframes|noscript|plaintext)(?=[\t\n\f\r />]|$)/i
+
+/** Where a comment or tag ends, and how many attributes the tag carries. */
+function readMarkup(html: string, match: RegExpExecArray): { end: number; attributes: number } {
+  let attributes = 0
+  if (match[0] === '<!--') {
+    COMMENT_END.lastIndex = match.index + 2
+    return { end: COMMENT_END.exec(html) ? COMMENT_END.lastIndex : Infinity, attributes }
+  }
+  if (match[2] === undefined) {
+    const end = html.indexOf('>', match.index + 2)
+    return { end: end === -1 ? Infinity : end + 1, attributes }
+  }
+  TAG_PART.lastIndex = match.index + match[0].length
+  for (let part = TAG_PART.exec(html); part; part = TAG_PART.exec(html)) {
+    if (part[1]) return { end: TAG_PART.lastIndex, attributes }
+    if (++attributes > MAX_TAG_ATTRIBUTES) break
+  }
+  return { end: Infinity, attributes }
+}
+
+/**
+ * Count a rich-text answer's attributes without parsing it, or return null when
+ * one tag, the nesting or the open formatting attributes are past their limit.
+ * Open elements are an upper bound: every opening tag counts, even one inside a
+ * comment or attribute; a closing tag only counts outside them and when it
+ * matches the innermost open element.
+ */
+function scanMarkup(html: string): number | null {
+  const open: { name: string; formatting: number }[] = []
+  let openFormatting = 0
+  let ignoreClosesBefore = 0
+  let attributes = 0
+  for (const match of html.matchAll(MARKUP_START)) {
+    const outside = match.index >= ignoreClosesBefore
+    let tagAttributes = 0
+    if (outside) {
+      const markup = readMarkup(html, match)
+      if (markup.attributes > MAX_TAG_ATTRIBUTES) return null
+      tagAttributes = markup.attributes
+      attributes += tagAttributes
+      ignoreClosesBefore = markup.end
+    }
+    const name = match[2]?.toLowerCase()
+    if (name === undefined) continue
+    if (match[1]) {
+      if (outside && open.at(-1)?.name === name) openFormatting -= open.pop()!.formatting
+    } else if (!VOID_TAGS.has(name)) {
+      const formatting = FORMATTING_TAGS.has(name) ? tagAttributes : 0
+      openFormatting += formatting
+      if (
+        open.push({ name, formatting }) > MAX_RICH_TEXT_DEPTH ||
+        openFormatting > MAX_OPEN_FORMATTING_ATTRIBUTES
+      ) {
+        return null
+      }
+    }
+  }
+  return attributes
+}
+
+function countTags(html: string): number {
+  return html.match(HTML_TAG)?.length ?? 0
+}
+
+/** What parsing this answer costs, or null when it is too costly to parse. */
+function richTextCost(html: string): { tags: number; attributes: number } | null {
+  if (html.length > MAX_RICH_TEXT_HTML_LENGTH || UNSUPPORTED_TAG.test(html)) return null
+  const tags = countTags(html)
+  if (tags > MAX_RICH_TEXT_TAGS) return null
+  const attributes = scanMarkup(html)
+  return attributes === null || attributes > MAX_RICH_TEXT_ATTRIBUTES ? null : { tags, attributes }
+}
 const MAX_NUMERIC_ABS = 1_000_000_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
@@ -123,6 +224,23 @@ export function validateResponse(
   }
   const ctx: EvalContext = { values, rows }
 
+  let richTextTags = 0
+  let richTextAttributes = 0
+  const validateAnswer = (field: FormField, value: unknown, fieldStage: 'draft' | 'submit') => {
+    if (field.type === 'rich_text' && typeof value === 'string') {
+      const cost = richTextCost(value)
+      richTextTags += cost?.tags ?? 0
+      richTextAttributes += cost?.attributes ?? 0
+      if (
+        richTextTags > MAX_RESPONSE_RICH_TEXT_TAGS ||
+        richTextAttributes > MAX_RESPONSE_RICH_TEXT_ATTRIBUTES
+      ) {
+        return field.validation?.message ?? t('Text is too long')
+      }
+    }
+    return validateFieldValue(field, value, fieldStage, t)
+  }
+
   for (const section of schema.sections) {
     const sectionVisible = !section.showIf || evaluateLogicRule(section.showIf, ctx)
 
@@ -152,7 +270,7 @@ export function validateResponse(
           if (!storesResponseValue(field)) continue
           const fieldVisible =
             sectionVisible && (!field.showIf || evaluateLogicRule(field.showIf, rowCtx))
-          const error = validateFieldValue(field, row[field.id], fieldVisible ? stage : 'draft', t)
+          const error = validateAnswer(field, row[field.id], fieldVisible ? stage : 'draft')
           if (error) {
             errors.push({
               fieldId: `${section.id}.${rowIndex}.${field.id}`,
@@ -168,7 +286,7 @@ export function validateResponse(
     for (const field of section.fields) {
       if (!storesResponseValue(field)) continue
       const fieldVisible = sectionVisible && (!field.showIf || evaluateLogicRule(field.showIf, ctx))
-      const error = validateFieldValue(field, values[field.id], fieldVisible ? stage : 'draft', t)
+      const error = validateAnswer(field, values[field.id], fieldVisible ? stage : 'draft')
       if (error) errors.push({ fieldId: field.id, sectionId: section.id, message: error })
     }
   }
@@ -799,6 +917,10 @@ export function validateFieldValue(
   if (!storesResponseValue(field)) return null
 
   const v = field.validation
+  // Checked first: the emptiness test below already parses the markup.
+  if (field.type === 'rich_text' && typeof value === 'string' && !richTextCost(value)) {
+    return v?.message ?? t('Text is too long')
+  }
   // Effective `required` is the union of `field.required` and the optional
   const required = field.required || v?.required
   const isEmpty = isFieldValueEmpty(field, value)
@@ -908,7 +1030,6 @@ export function validateFieldValue(
     }
     case 'rich_text': {
       if (typeof value !== 'string') return v?.message ?? t('Must be text')
-      if (value.length > MAX_RICH_TEXT_HTML_LENGTH) return v?.message ?? t('Text is too long')
       const text = htmlToText(value)
       if (text.length > MAX_LONG_TEXT_LENGTH) return v?.message ?? t('Text is too long')
       if (v?.minLength !== undefined && text.length < v.minLength)

@@ -3,11 +3,12 @@
 import { GeneratedText, useGeneratedTranslations, GeneratedValue } from '@/i18n/generated'
 
 // Global ⌘K / Ctrl+K quick launcher for the assistant. Opens a command-style
-// input anywhere in the app; submitting routes to /assistant with the prompt.
+// input anywhere in the app; submitting hands the prompt to /assistant.
 
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { CornerDownLeft, Sparkles } from 'lucide-react'
+import { handOffAssistantPrompt } from '@/lib/assistant/handoff'
 
 export function AssistantLauncher() {
   const tGenerated = useGeneratedTranslations()
@@ -40,7 +41,8 @@ export function AssistantLauncher() {
     const q = text.trim()
     setOpen(false)
     setText('')
-    router.push(q ? `/assistant?q=${encodeURIComponent(q)}` : '/assistant')
+    router.push('/assistant')
+    if (q) handOffAssistantPrompt(q)
   }
 
   return (
